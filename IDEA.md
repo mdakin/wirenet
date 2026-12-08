@@ -169,4 +169,42 @@ To answer that honestly, `experiments/03_transfer_and_tree.py` (3 seeds, real 64
    - **Hierarchical prototype routing ($O(\log T)$ tree lookup) over flat independent experts** when scaling to hundreds/thousands of domains where linear prototype search becomes slow.
    - **Shared frozen backbone + tiny low-rank / adapter deltas** when total parameter budget cannot grow linearly with independent full MLPs.
 
+---
+
+## 8. Experiment 04: Task-Free Self-Growing `ProtoTreeNet` & 16-Domain Scaling
+
+Putting the findings of Experiments 01–03 together, we implemented **`ProtoTreeNet`** (`src/wirenet/prototree.py`), which cleanly **decouples routing from computation**:
+1. **Shared Frozen Backbone + Tiny Rank-6 LoRA Leaf Adapters:** A single residual backbone is trained during initial warmup and frozen permanently; each discovered leaf owns only tiny rank-6 LoRA deltas + a classification head (`~3.3K` params/leaf vs. `~9.2K` for a full MLP).
+2. **Balanced Binary Prototype Routing Tree (`BalancedProtoRouter`):** Indexes all frozen leaves into a height-$\lceil \log_2 L \rceil$ binary tree; inference takes $O(\log L)$ cheap distance checks (`beam=1` or `2`) and executes **only 1 leaf adapter** ($O(1)$ neural FLOPs, zero negative parent transfer).
+3. **Completely Task-Free Online Drift Detection (`observe_batch`):** Never sees task boundaries during training or task IDs at test time—detects persistent loss spikes (`patience=3`), freezes mastered leaves (discarding temporary buffers $\to$ **0% replay**), and recognizes silent revisits to frozen leaves without duplicating them.
+
+### Benchmark 4A: Task-Free 8-Domain Real Digits Stream + Silent Mid-Stream Revisit (3 Seeds)
+*(Continuous stream `T0 → T1 → T2 → T3 → [42-batch Revisit T0!] → T4 → T5 → T6 → T7`; ZERO task boundaries, ZERO task IDs)*
+
+| Model | Boundaries | Params | Route FLOPs | Total FLOPs | Final Avg Acc | Discovered Leaves (Height) | Revisits Caught |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| `ResNetMLP (Online, 0% Replay)` | Task-Free | 55,630 | `0` | `109.3K` | `35.55 ± 1.13%` | `1.0 (H=0)` | `0` |
+| `ResNetMLP + Reservoir Replay (3%)` | Task-Free | 55,630 | `0` | `109.3K` | `86.18 ± 0.80%` | `1.0 (H=0)` | `0` |
+| `ProtoTreeNet (LoRA r=6, beam=1)` | **Task-Free** | **42,128** | **`4.2K`** | `41.1K` | `82.70 ± 0.57%` | **`8.0 (H=3)`** | **`42 / 42`** |
+| **`ProtoTreeNet (LoRA r=6, beam=2)`** | **Task-Free** | **42,128** | **`7.7K`** | **`44.5K`** | **`93.28 ± 0.34%`** | **`8.0 (H=3)`** | **`42 / 42`** |
+| *`Independent Full-MLPs + Flat Scan`* | *OracleBnd* | *73,808* | *`15.4K`* | *`33.0K`* | *`94.30 ± 0.26%`* | *`8.0 (H=0)`* | *—* |
+
+### Benchmark 4B: 16-Domain Scaling (All 16 Dihedral × Contrast Real Digit Domains, 3 Seeds)
+
+| Model | Boundaries | Params | Route FLOPs | Total FLOPs | Final Avg Acc | Discovered Leaves (Height) |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: |
+| `ResNetMLP (Online, 0% Replay)` | Task-Free | 76,170 | `0` | `150.0K` | `33.89 ± 1.39%` | `1.0 (H=0)` |
+| `ResNetMLP + Reservoir Replay (3%)` | Task-Free | 76,170 | `0` | `150.0K` | `84.23 ± 1.30%` | `1.0 (H=0)` |
+| `ProtoTreeNet (LoRA r=6, beam=1)` | **Task-Free** | **68,320** | **`5.0K`** | `41.9K` | `70.74 ± 0.86%` | **`16.0 (H=4)`** |
+| **`ProtoTreeNet (LoRA r=6, beam=2)`** | **Task-Free** | **68,320** | **`9.2K`** | **`46.1K`** | **`83.26 ± 0.75%`** | **`16.0 (H=4)`** |
+| *`Independent Full-MLPs + Flat Scan`* | *OracleBnd* | *147,616* | *`30.7K`* | *`48.4K`* | *`88.35 ± 0.16%`* | *`16.0 (H=0)`* |
+
+![Experiment 04 Task-Free ProtoTreeNet and 16-Domain Scaling](outputs/exp04_task_free_prototree.png)
+
+### Key Takeaways from Experiment 04
+- **100% exact task-free structure discovery across all seeds:** Without ever seeing task boundaries, `ProtoTreeNet` discovered **exact `8.0/8` leaves** in 4A (catching **`42/42`** silent Domain-0 revisit batches with zero duplicate spawning) and **exact `16.0/16` leaves** in 4B.
+- **Strong accuracy-memory-compute Pareto frontier:** On 8 domains, `ProtoTreeNet (beam=2)` reaches **`93.28%`** (**`+7.1%`** over `ResNetMLP + 3% Reservoir Replay` with **0% replay**, **`43%` fewer parameters** than `Independent Full-MLPs`, and **`2.0×` faster routing**). At 16 domains, it is **`2.16×` smaller** than `Independent Full-MLPs` (`68.3K` vs `147.6K`), uses **`3.3×` fewer routing FLOPs** (`9.2K` vs `30.7K`), and runs **`3.3×` fewer total FLOPs** than `ResNetMLP` (`46.1K` vs `150.0K`).
+- **Remaining honest stress tests for real-world scale:** Moving beyond `8×8` grayscale digits to **embedding-space prototype trees** on natural RGB photos (e.g., Split-CIFAR-10 / CORe50 on a frozen pretrained/self-supervised encoder) and **heavily overlapping Class-Incremental streams** where top-2 confidence-calibrated leaf fusion may be needed.
+
+
 

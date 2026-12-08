@@ -209,3 +209,87 @@ def test_fractal_binary_tree_depth_and_flops():
     assert t_stats.active_flops < c_stats.active_flops
 
 
+def test_prototree_task_free_split_and_revisit():
+    """Verify ProtoTreeNet discovers 3 regimes with zero boundary labels and ignores a revisit."""
+    from wirenet import ProtoTreeNet
+
+    torch.manual_seed(11)
+    model = ProtoTreeNet(
+        in_dim=12,
+        out_dim=4,
+        width=32,
+        lora_rank=4,
+        num_prototypes=4,
+        backbone_warmup_batches=12,
+        min_leaf_batches=15,
+        drift_patience=2,
+        lr=1.5e-2,
+    )
+
+    # 3 clearly separated regimes with conflicting class rules
+    centers = [torch.zeros(12), torch.zeros(12), torch.zeros(12)]
+    centers[0][0] = 5.0
+    centers[1][1] = 5.0
+    centers[2][2] = 5.0
+
+    def make_regime(idx: int, n: int = 256):
+        z = torch.randn(n, 12) * 0.4
+        x = z + centers[idx]
+        # Conflicting labels across regimes
+        if idx == 0:
+            y = ((z[:, 3] > 0).long() * 2 + (z[:, 4] > 0).long())
+        elif idx == 1:
+            y = ((z[:, 3] < 0).long() * 2 + (z[:, 4] > 0).long())
+        else:
+            y = ((z[:, 3] > 0).long() * 2 + (z[:, 4] < 0).long())
+        return x, y
+
+    r0 = make_regime(0)
+    r1 = make_regime(1)
+    r2 = make_regime(2)
+
+    # Stream: R0 -> R1 -> R0 (revisit!) -> R2 with ZERO boundary hints
+    for rx, ry in [r0, r1, r0, r2]:
+        n_epochs = 8 if (rx is not r0 or model.total_batches_seen == 0) else 4
+        for _ in range(n_epochs):
+            for s in range(0, rx.size(0), 64):
+                model.observe_batch(rx[s : s + 64], ry[s : s + 64])
+
+    model.freeze_active_leaf()
+    assert len(model.leaves) == 3, f"Expected 3 discovered leaves (no revisit duplicate), got {len(model.leaves)}"
+    assert model.revisit_batches > 0
+    assert model.router.height == 2  # ceil(log2(3)) = 2
+
+    model.eval()
+    with torch.no_grad():
+        for idx, (rx, ry) in enumerate([r0, r1, r2]):
+            acc = (model(rx).argmax(dim=-1) == ry).float().mean().item()
+            assert acc > 0.80, f"Regime {idx} accuracy too low: {acc:.2f}"
+
+
+def test_balanced_proto_router_log_scaling():
+    """Verify 16-leaf BalancedProtoRouter has exact height 4 and far fewer routing FLOPs than flat scan."""
+    from wirenet import BalancedProtoRouter, NoveltyEnvelope
+
+    torch.manual_seed(13)
+    envs = []
+    for k in range(16):
+        env = NoveltyEnvelope(in_dim=64, num_prototypes=10)
+        center = torch.zeros(64)
+        center[k * 4 : (k + 1) * 4] = 4.0
+        env.fit(torch.randn(100, 64) * 0.5 + center)
+        envs.append(env)
+
+    router = BalancedProtoRouter(summary_k=2)
+    router.rebuild(envs)
+    assert router.height == 4  # log2(16) == 4
+
+    x = torch.randn(64, 64) * 0.5
+    x[:, 0:4] += 4.0
+    leaf_ids, _, tree_flops = router.route(x, beam_width=1)
+    flat_flops = sum(e.flops_per_sample() for e in envs)
+    assert tree_flops < 0.25 * flat_flops
+    assert (leaf_ids == 0).float().mean().item() > 0.90
+
+
+
