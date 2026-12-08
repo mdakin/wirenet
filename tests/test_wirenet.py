@@ -125,3 +125,55 @@ def test_baselines_run_and_report_flops():
     m_out, m_lb = moe(x)
     assert m_out.shape == (8, 1) and m_lb.item() > 0 and moe.active_flops_per_sample() > 0
     assert count_parameters(res) > 0
+
+
+def test_continual_novelty_expansion_zero_forgetting():
+    """Verify frozen fractal expansion preserves Task-0 outputs while adapting cleanly to Task-1."""
+    torch.manual_seed(7)
+    model = WireDAG(in_dim=8, out_dim=4, num_nodes=3, state_dim=12, node_hidden=12, child_nodes=2)
+    model.set_gate_noise(0.0)
+
+    # Task 0 data around -3, Task 1 data around +3
+    x0 = torch.randn(128, 8) - 3.0
+    x1 = torch.randn(128, 8) + 3.0
+
+    # Capture Task 0 frontier activations and expand to depth 1
+    captured = model.capture_frontier_activations(x0)
+    model.eval()
+    with torch.no_grad():
+        y0_before = model(x0)
+
+    node_name, new_params = model.expand_frontier_for_new_task(
+        captured_activations=captured,
+        use_novelty_envelope=True,
+        num_prototypes=4,
+        lo_quantile=0.95,
+    )
+    assert node_name == "root.n2"
+    assert model.max_depth() == 1
+    assert len(new_params) > 0
+    # All previous parameters must be frozen
+    assert not model.readout.weight.requires_grad
+    assert not model.nodes[0].fc1.weight.requires_grad
+
+    # Train new child branch heavily on Task 1
+    opt = torch.optim.AdamW(new_params, lr=2e-2)
+    y1_target = torch.randint(0, 4, (128,))
+    for _ in range(15):
+        opt.zero_grad()
+        loss = torch.nn.functional.cross_entropy(model(x1), y1_target)
+        loss.backward()
+        opt.step()
+
+    # Check that Task 0 outputs on in-distribution samples are nearly untouched (zero forgetting)
+    # while Task 1 triggers high zoom rate
+    model.eval()
+    with torch.no_grad():
+        y0_after, stats0 = model(x0, return_stats=True)
+        _, stats1 = model(x1, return_stats=True)
+
+    # At lo_quantile=0.95, >=90% of x0 samples should skip the child completely
+    assert stats0.zoom_rates["root.n2"] <= 0.10
+    assert stats1.zoom_rates["root.n2"] >= 0.90
+    assert (y0_before - y0_after).abs().median().item() < 1e-6
+

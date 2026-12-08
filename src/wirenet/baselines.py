@@ -9,6 +9,10 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+def count_total_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())
+
+
 class ResNetMLP(nn.Module):
     """Standard pre-norm residual MLP with uniform depth and width."""
 

@@ -106,3 +106,94 @@ class ConditionalZoomGate(nn.Module):
 
     def flops_per_sample(self) -> float:
         return float(2 * self.in_dim * self.hidden_dim + 2 * self.hidden_dim)
+
+
+class NoveltyEnvelope(nn.Module):
+    """
+    Lightweight frozen familiarity/novelty envelope for zero-replay continual subdivision.
+    Fits K cluster prototypes (centroids + per-cluster radii) on the activations observed
+    during the task that a node just mastered. At inference time:
+      - In-distribution (familiar) activations -> novelty score near 0.0 (keeps child SubDAG closed)
+      - Out-of-distribution (novel task) activations -> novelty score near 1.0 (opens child SubDAG)
+    Requires zero raw replay data (only K * (d + 1) floats).
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        num_prototypes: int = 12,
+        lo_quantile: float = 0.85,
+        margin_scale: float = 1.6,
+    ):
+        super().__init__()
+        self.in_dim = in_dim
+        self.num_prototypes = num_prototypes
+        self.lo_quantile = lo_quantile
+        self.margin_scale = margin_scale
+
+        self.register_buffer("centroids", torch.zeros(num_prototypes, in_dim))
+        self.register_buffer("inv_var", torch.ones(num_prototypes))
+        self.register_buffer("tau_lo", torch.tensor(1.0))
+        self.register_buffer("tau_hi", torch.tensor(2.0))
+        self.register_buffer("fitted", torch.tensor(False))
+
+    @torch.no_grad()
+    def fit(self, activations: torch.Tensor, n_iters: int = 15):
+        """Fits K-means prototypes and distance thresholds on (N, d) frozen activations."""
+        x = activations.detach().float()
+        N, d = x.shape
+        K = min(self.num_prototypes, max(1, N))
+
+        # Deterministic farthest-first / k-means++ style seeding for stable prototypes
+        centroids = torch.empty(K, d, device=x.device, dtype=x.dtype)
+        centroids[0] = x[0]
+        for k in range(1, K):
+            dists = torch.cdist(x, centroids[:k]).min(dim=1).values
+            centroids[k] = x[dists.argmax()]
+
+        for _ in range(n_iters):
+            dists = torch.cdist(x, centroids)  # (N, K)
+            assign = dists.argmin(dim=1)
+            for k in range(K):
+                mask = assign == k
+                if mask.any():
+                    centroids[k] = x[mask].mean(dim=0)
+
+        dists_sq = torch.cdist(x, centroids).pow(2)
+        min_d2, assign = dists_sq.min(dim=1)
+        global_var = float(min_d2.mean().item()) + 1e-4
+
+        inv_var = torch.full((self.num_prototypes,), 1.0 / global_var, device=x.device, dtype=x.dtype)
+        full_centroids = torch.zeros(self.num_prototypes, d, device=x.device, dtype=x.dtype)
+        full_centroids[:K] = centroids
+        if K < self.num_prototypes:
+            full_centroids[K:] = centroids[0]
+        for k in range(K):
+            mask = assign == k
+            if int(mask.sum().item()) >= 3:
+                c_var = float(min_d2[mask].mean().item()) + 0.1 * global_var
+                inv_var[k] = 1.0 / c_var
+
+        norm_d2 = (dists_sq * inv_var[:K].unsqueeze(0)).min(dim=1).values
+        q_lo = float(torch.quantile(norm_d2, self.lo_quantile).item())
+        q_hi = max(q_lo * self.margin_scale, q_lo + 0.5)
+
+        self.centroids.copy_(full_centroids)
+        self.inv_var.copy_(inv_var)
+        self.tau_lo.fill_(q_lo)
+        self.tau_hi.fill_(q_hi)
+        self.fitted.fill_(True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Returns novelty mask m(x) in [0, 1] of shape (B, 1)."""
+        if not bool(self.fitted.item()):
+            return torch.ones(x.size(0), 1, device=x.device, dtype=x.dtype)
+        dists_sq = torch.cdist(x.float(), self.centroids).pow(2)  # (B, K)
+        norm_d2 = (dists_sq * self.inv_var.unsqueeze(0)).min(dim=1, keepdim=True).values
+        denom = (self.tau_hi - self.tau_lo).clamp_min(1e-4)
+        mask = ((norm_d2 - self.tau_lo) / denom).clamp(0.0, 1.0)
+        return mask.to(dtype=x.dtype)
+
+    def flops_per_sample(self) -> float:
+        return float(3 * self.num_prototypes * self.in_dim)
+

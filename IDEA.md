@@ -83,7 +83,48 @@ Before testing on large datasets, we built a fast 3-seed falsification suite (`e
 
 ---
 
-## 5. Next Planned Experiments
+## 5. Experiment 02B: Continual Learning via Fractal Subdivision (NO Task ID)
 
-- **Experiment 02A — Frozen-Coarse Hierarchical Refinement (True Neural AMR):** Freeze `coarse_net` upon subdivision so `sub_dag` fits *only* the localized residual error, testing whether `zoom_gate` cleanly locks onto sharp pockets (`AvgZoom ~ 15–25%`) and beats a ResNet of equal active FLOPs on harder multi-scale landscapes.
-- **Experiment 02B — Continual / Incremental Learning (Zero Forgetting):** Freeze the root network after Task 1 and subdivide only high-conflict nodes with gated child `SubDAG`s when Task 2 arrives—testing whether fractal residual subdivision prevents catastrophic forgetting by construction.
+To test where recursive fractal subdivision genuinely beats monolithic ResNets, we pivoted to **4-task sequential domain-incremental continual learning** (`experiments/02_continual_fractal.py`, 3 seeds, **NO task ID at test time**).
+
+### Mechanism (`fractal_readout=True` + `NoveltyEnvelope` + Cross-Level `raw_x` Skip)
+1. Train root `WireDAG` on Task 0, then **freeze all Task 0 weights** and fit a tiny frozen K-prototype familiarity detector ([`NoveltyEnvelope`](src/wirenet/gates.py)) on Task 0's raw inputs (storing zero raw samples—only $K \times (d+1)$ floats).
+2. When Task $t \ge 1$ arrives, subdivide the active frontier readout node ($d \to d+1$):
+   $$y_d(x) = y_{d-1}(x) + m_{\text{novel}}^{(d-1)}(x) \cdot g_{\text{learned}}^{(d-1)}(x) \cdot \text{SubDAG}_d\big([a_{d-1}, x]\big)$$
+   - Familiar Task $0 \dots t-1$ inputs hit $m_{\text{novel}} \approx 0$, **exiting early at shallower fractal depth** (zero weight overwrite, fewer FLOPs).
+   - Novel Task $t$ inputs zoom into `SubDAG_d`, reusing frozen parent features $a_{d-1}$ plus uncompressed $x$ while writing an unconstrained residual directly in logit space (`fractal_readout=True`, eliminating depth rank attenuation).
+
+### Benchmark 2A: 4-Regime 16D Classification (Conflicting Nonlinear Rules, 3 Seeds)
+
+| Model | Replay | Params | Active FLOPs | Final Avg Acc | Forgetting | Per-Task `[T0 / T1 / T2 / T3]` |
+| :--- | :---: | ---: | :---: | ---: | ---: | :--- |
+| `ResNetMLP (Seq Fine-Tune)` | `0%` | 18,244 | `35.3K` | `41.88 ± 0.69%` | `60.42%` | `[23.8 / 21.3 / 31.6 / 90.9]` |
+| `ResNetMLP + EWC` | `0%` | 18,244 | `35.3K` | `43.81 ± 1.61%` | `58.06%` | `[27.6 / 25.7 / 31.5 / 90.4]` |
+| **`Fractal WireNet (Novelty Zoom)`** | **`0%`** | **14,336** | **`9.9K → 28.2K`** | **`67.77 ± 1.79%`** | **`2.81%`** | **`[79.0 / 69.5 / 54.9 / 67.7]`** |
+| `ResNetMLP + Replay (2%)` | `2%` | 18,244 | `35.3K` | `55.35 ± 0.90%` | `40.06%` | `[38.7 / 47.9 / 46.1 / 88.7]` |
+| `ResNetMLP + EWC + Replay (2%)` | `2%` | 18,244 | `35.3K` | `60.92 ± 2.83%` | `31.92%` | `[40.8 / 60.0 / 54.1 / 88.7]` |
+| `Fractal WireNet + Replay (2%)` | `2%` | 14,987 | `10.3K → 29.4K` | `67.17 ± 1.78%` | `2.31%` | `[78.4 / 69.4 / 54.6 / 66.3]` |
+| *`ResNetMLP (Joint Oracle Ceiling)`* | *`100%`* | *18,244* | *`35.3K`* | *`86.23 ± 0.77%`* | *`0.00%`* | *`[83.3 / 86.3 / 85.4 / 89.9]`* |
+
+### Benchmark 2B: Real Handwritten Digits (64D, 10 Classes, 4 Sequential Domains, 3 Seeds)
+*(Sequential domains: Upright $\to$ $90^\circ$ Rotated $\to$ $180^\circ$ Rotated $\to$ Contrast-Inverted; evaluated combined with NO task ID)*
+
+| Model | Replay | Params | Active FLOPs | Final Avg Acc | Forgetting | Per-Task `[Up / R90 / R180 / Inv]` |
+| :--- | :---: | ---: | :---: | ---: | ---: | :--- |
+| `ResNetMLP (Seq Fine-Tune)` | `0%` | 44,842 | `87.9K` | `35.98 ± 0.92%` | `80.77%` | `[ 4.1 / 15.7 / 27.4 / 96.7]` |
+| `ResNetMLP + EWC` | `0%` | 44,842 | `87.9K` | `36.02 ± 0.89%` | `80.69%` | `[ 4.2 / 15.7 / 27.6 / 96.6]` |
+| **`Fractal WireNet (Novelty Zoom)`** | **`0%`** | **31,992** | **`23.5K → 71.0K`** | **`89.15 ± 0.70%`** | **`3.90%`** | **`[90.4 / 90.9 / 82.4 / 92.8]`** |
+| `ResNetMLP + Replay (3%)` | `3%` | 44,842 | `87.9K` | `83.39 ± 0.52%` | `17.43%` | `[69.1 / 78.2 / 89.1 / 97.1]` |
+| `ResNetMLP + EWC + Replay (3%)` | `3%` | 44,842 | `87.9K` | `83.46 ± 0.57%` | `17.33%` | `[69.3 / 78.2 / 89.2 / 97.1]` |
+| **`Fractal WireNet + Replay (3%)`** | **`3%`** | **34,371** | **`25.0K → 75.7K`** | **`89.98 ± 0.48%`** | **`2.57%`** | **`[91.2 / 93.1 / 82.3 / 93.3]`** |
+| *`ResNetMLP (Joint Oracle Ceiling)`* | *`100%`* | *44,842* | *`87.9K`* | *`96.54 ± 0.50%`* | *`0.00%`* | *`[96.6 / 96.3 / 96.7 / 96.6]`* |
+
+![Experiment 02B Continual Learning Results](outputs/exp02_continual_fractal.png)
+
+### Key Takeaways & Next Stress Tests
+- **First genuine, large, multi-seed win for WireNet:** On real 64D handwritten digits with **0% replay and no task ID**, `Fractal WireNet` reaches **`89.15%` avg accuracy (`3.9%` forgetting)**—beating `ResNetMLP + EWC` by **`+53.1%`** and even beating `ResNetMLP + EWC + 3% Replay` (`83.46%`) while using **`29%` fewer parameters** and **`3.7×` fewer FLOPs** on early tasks (`23.5K` vs `87.9K`).
+- **Honest stress tests needed next:**
+  1. **Ablation vs. Non-Fractal Prototype-Gated Ensemble:** Isolate how much gain comes from *fractal residual reuse* ($a_{d-1} + x$) vs. simply routing between 4 independent MLPs via `NoveltyEnvelope`—especially in low-data forward-transfer regimes.
+  2. **Tree Branching (Breadth + Depth) for 10+ Tasks:** Replace linear depth chaining ($d = 0 \to 1 \to 2 \to 3$) with true tree branching so compute grows as $O(\log T)$ instead of $O(T)$.
+  3. **Class-Incremental Benchmarks (Split-MNIST / Split-Fashion-MNIST / Split-CIFAR-10):** Test under disjoint class labels with no task ID.
+

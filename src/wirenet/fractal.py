@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from wirenet.gates import ConditionalZoomGate
+from wirenet.gates import ConditionalZoomGate, NoveltyEnvelope
 
 if TYPE_CHECKING:
     from wirenet.dag import WireDAG
@@ -27,11 +27,11 @@ class FractalNode(nn.Module):
     Recursive compute node for WireNet:
       - At depth 0 (leaf): a lightweight micro-MLP `coarse_net(x)` (`in_dim -> hidden_dim -> out_dim`).
       - When subdivided (depth >= 1): NON-DESTRUCTIVE function-preserving residual refinement:
-            y(x) = coarse_net(x) + g(x) * sub_dag(x)
+            y(x) = coarse_net(x) + (m_novel(x) * g(x)) * sub_dag(x)
         where `sub_dag` is itself a full `WireDAG` of child `FractalNode`s (which can subdivide
         recursively to depth 2, 3, ...) initialized to output exact 0.0 so subdivision never shocks
-        the loss, and `g(x) in [0, 1]` is an input-dependent Hard-Concrete zoom gate so easy
-        samples skip `sub_dag` completely (g(x) == 0.0 -> 0 child FLOPs).
+        the loss, `g(x) in [0, 1]` is a learned conditional zoom gate, and `m_novel(x) in [0, 1]`
+        is an optional frozen `NoveltyEnvelope` that keeps familiar prior-task inputs out of `sub_dag`.
 
     Tracks gradient conflict: Var(g) = E[||g||^2] - ||E[g]||^2 across training steps so we
     subdivide nodes that have hit a genuine representational bottleneck (conflicting updates
@@ -75,8 +75,9 @@ class FractalNode(nn.Module):
         if self.skip is not None:
             nn.init.xavier_uniform_(self.skip.weight, gain=0.5)
 
-        # Optional recursive child sub-network (created on .subdivide())
+        # Optional recursive child sub-network & novelty envelope (created on .subdivide())
         self.zoom_gate: ConditionalZoomGate | None = None
+        self.novelty_envelope: NoveltyEnvelope | None = None
         self.sub_dag: WireDAG | None = None
 
         # Gradient-conflict statistics for principled subdivision selection
@@ -85,6 +86,8 @@ class FractalNode(nn.Module):
         self.register_buffer("grad_sq_ema", torch.tensor(0.0))
         self.register_buffer("stat_steps", torch.tensor(0, dtype=torch.long))
         self.last_zoom_rate: float = 0.0
+        self._capture_activations: bool = False
+        self._captured_buffer: list[torch.Tensor] = []
 
     @property
     def is_subdivided(self) -> bool:
@@ -107,6 +110,25 @@ class FractalNode(nn.Module):
         if self.skip is not None:
             return out + self.skip(x)
         return out + x
+
+    def freeze_coarse(self):
+        """Freezes coarse micro-MLP weights so prior learned knowledge cannot be overwritten."""
+        for mod in (self.norm, self.fc1, self.fc2, self.skip):
+            if mod is not None:
+                for p in mod.parameters():
+                    p.requires_grad = False
+
+    def start_capture(self):
+        self._capture_activations = True
+        self._captured_buffer = []
+
+    def stop_capture(self) -> torch.Tensor | None:
+        self._capture_activations = False
+        if not self._captured_buffer:
+            return None
+        cat = torch.cat(self._captured_buffer, dim=0)
+        self._captured_buffer = []
+        return cat
 
     @torch.no_grad()
     def update_conflict_stats(self, decay: float = 0.9):
@@ -142,30 +164,63 @@ class FractalNode(nn.Module):
         return var / max(1, self.grad_vec_ema.numel())
 
     @torch.no_grad()
-    def subdivide(self, zoom_warmup_epochs: int = 0) -> list[nn.Parameter]:
+    def subdivide(
+        self,
+        zoom_warmup_epochs: int = 0,
+        freeze_coarse: bool = False,
+        novelty_activations: torch.Tensor | None = None,
+        raw_in_dim: int = 0,
+        num_prototypes: int = 12,
+        lo_quantile: float = 0.85,
+        margin_scale: float = 1.6,
+        use_learned_zoom_gate: bool = True,
+        child_fractal_readout: bool = False,
+    ) -> list[nn.Parameter]:
         """
         Non-destructive function-preserving subdivision:
-        Keeps `coarse_net` intact and attaches a zero-initialized child `WireDAG` gated by
-        a `ConditionalZoomGate`. `zoom_warmup_epochs` keeps the zoom gate open while the
-        child sub-DAG warms up on the residual so the compute penalty cannot slam it shut prematurely.
+        Keeps `coarse_net` intact (and optionally freezes it) and attaches a zero-initialized
+        child `WireDAG` gated by `m_novel(gate_in) * g_learned(gate_in)`.
+        If `raw_in_dim > 0`, the child `WireDAG` receives `[a_v, x_raw]` (cross-level input skip)
+        and `NoveltyEnvelope` / `ConditionalZoomGate` operate on uncompressed `x_raw`.
         """
         if self.is_subdivided:
             return []
 
         from wirenet.dag import WireDAG
 
+        if freeze_coarse:
+            self.freeze_coarse()
+
         device = self.fc1.weight.device
         dtype = self.fc1.weight.dtype
+        self.raw_in_dim = raw_in_dim
+        gate_in_dim = raw_in_dim if raw_in_dim > 0 else self.in_dim
+        sub_in_dim = self.in_dim + raw_in_dim
 
-        self.zoom_gate = ConditionalZoomGate(
-            in_dim=self.in_dim,
-            hidden_dim=self.zoom_gate_hidden,
-            init_bias=1.5,
-        ).to(device=device, dtype=dtype)
-        self.zoom_gate.warmup_epochs_left = zoom_warmup_epochs
+        if novelty_activations is not None and novelty_activations.size(0) > 0:
+            env = NoveltyEnvelope(
+                in_dim=gate_in_dim,
+                num_prototypes=num_prototypes,
+                lo_quantile=lo_quantile,
+                margin_scale=margin_scale,
+            ).to(device=device, dtype=dtype)
+            env.fit(novelty_activations.to(device=device, dtype=dtype))
+            self.novelty_envelope = env
+        else:
+            self.novelty_envelope = None
+
+        if use_learned_zoom_gate:
+            self.zoom_gate = ConditionalZoomGate(
+                in_dim=gate_in_dim,
+                hidden_dim=self.zoom_gate_hidden,
+                init_bias=1.5,
+            ).to(device=device, dtype=dtype)
+            self.zoom_gate.warmup_epochs_left = zoom_warmup_epochs
+        else:
+            self.zoom_gate = None
 
         self.sub_dag = WireDAG(
-            in_dim=self.in_dim,
+            in_dim=sub_in_dim,
             out_dim=self.out_dim,
             num_nodes=self.child_nodes,
             state_dim=self.child_state_dim,
@@ -177,21 +232,29 @@ class FractalNode(nn.Module):
             child_state_dim=self.child_state_dim,
             child_hidden_dim=self.child_hidden_dim,
             zero_init_readout=True,
+            fractal_readout=child_fractal_readout,
             prefix=f"{self.name}/d{self.depth + 1}",
         ).to(device=device, dtype=dtype)
 
-        new_params = list(self.zoom_gate.parameters()) + list(self.sub_dag.parameters())
+        new_params: list[nn.Parameter] = []
+        if self.zoom_gate is not None:
+            new_params.extend(list(self.zoom_gate.parameters()))
+        new_params.extend(list(self.sub_dag.parameters()))
         return new_params
 
     def forward(
-        self, x: torch.Tensor, active_sample_mask: torch.Tensor | None = None
+        self, x: torch.Tensor, raw_x: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, NodeStats]:
         device = x.device
         zero = torch.zeros((), device=device, dtype=x.dtype)
+        if self._capture_activations and not self.is_subdivided:
+            cap = raw_x if raw_x is not None else x
+            self._captured_buffer.append(cap.detach().cpu())
+
         coarse = self._coarse_forward(x)
 
         coarse_flops = self.coarse_flops_per_sample()
-        if not self.is_subdivided or self.zoom_gate is None or self.sub_dag is None:
+        if not self.is_subdivided or self.sub_dag is None:
             return coarse, NodeStats(
                 active_flops=coarse_flops,
                 total_flops=coarse_flops,
@@ -200,16 +263,36 @@ class FractalNode(nn.Module):
                 zoom_rates={},
             )
 
-        g, open_prob = self.zoom_gate(x)  # (B, 1)
-        gate_flops = self.zoom_gate.flops_per_sample()
+        use_raw = getattr(self, "raw_in_dim", 0) > 0 and raw_x is not None
+        gate_in = raw_x if use_raw else x
+        sub_in = torch.cat([x, raw_x], dim=-1) if use_raw else x  # type: ignore[list-item]
+
+        gate_flops = 0.0
+        if self.zoom_gate is not None:
+            g_learned, open_prob = self.zoom_gate(gate_in)  # (B, 1)
+            gate_flops += self.zoom_gate.flops_per_sample()
+        else:
+            g_learned = torch.ones(x.size(0), 1, device=device, dtype=x.dtype)
+            open_prob = torch.zeros(x.size(0), 1, device=device, dtype=x.dtype)
+
+        if self.novelty_envelope is not None:
+            m_novel = self.novelty_envelope(gate_in)  # (B, 1)
+            gate_flops += self.novelty_envelope.flops_per_sample()
+            g = m_novel * g_learned
+        else:
+            g = g_learned
+
         active_zoom_mask = (g.squeeze(-1) > 0.0)
         zoom_frac = float(active_zoom_mask.float().mean().item())
         self.last_zoom_rate = zoom_frac
 
-        # Exact conditional execution at eval time: only evaluate sub_dag on samples with g(x) > 0
-        if not self.training:
+        # Exact conditional execution whenever samples are gated off (always at eval, and when m_novel==0)
+        if not self.training or (self.novelty_envelope is not None and not active_zoom_mask.all()):
             if active_zoom_mask.any():
-                sub_out_active, sub_stats = self.sub_dag(x[active_zoom_mask], return_stats=True)
+                raw_sub = raw_x[active_zoom_mask] if raw_x is not None else None
+                sub_out_active, sub_stats = self.sub_dag(
+                    sub_in[active_zoom_mask], return_stats=True, raw_x=raw_sub
+                )
                 refine = torch.zeros_like(coarse)
                 refine[active_zoom_mask] = g[active_zoom_mask] * sub_out_active
                 out = coarse + refine
@@ -226,7 +309,7 @@ class FractalNode(nn.Module):
                 child_zoom_cost = zero
                 child_rates = {}
         else:
-            sub_out, sub_stats = self.sub_dag(x, return_stats=True)
+            sub_out, sub_stats = self.sub_dag(sub_in, return_stats=True, raw_x=raw_x)
             out = coarse + g * sub_out
             child_active_flops = zoom_frac * sub_stats.active_flops
             child_total_flops = sub_stats.total_flops
@@ -234,7 +317,6 @@ class FractalNode(nn.Module):
             child_zoom_cost = sub_stats.zoom_cost
             child_rates = sub_stats.zoom_rates
 
-        # Differentiable compute penalty weighted by relative depth cost
         my_zoom_cost = open_prob.mean()
         rates = {self.name: zoom_frac}
         rates.update(child_rates)
