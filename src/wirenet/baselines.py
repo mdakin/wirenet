@@ -1,8 +1,17 @@
+"""
+Strong Baselines for Evaluating Neural Adaptive Mesh Refinement
+===============================================================
+  1. `ResNetMLP`: Standard pre-norm residual stream across uniform width/depth scales.
+  2. `MultiScaleFourierMLP`: Global high-frequency sinusoidal + smooth residual MLP (tests what
+     happens when high-frequency capacity is applied *globally everywhere* instead of locally).
+  3. `FlatMoE`: Standard top-k Mixture-of-Experts conditional compute with load-balancing loss.
+"""
+
+from __future__ import annotations
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-from wirenet.gates import HardConcreteGate
 
 
 def count_parameters(model: nn.Module) -> int:
@@ -16,7 +25,7 @@ def count_total_parameters(model: nn.Module) -> int:
 class ResNetMLP(nn.Module):
     """Standard pre-norm residual MLP with uniform depth and width."""
 
-    def __init__(self, in_dim: int, out_dim: int, width: int = 48, num_blocks: int = 4):
+    def __init__(self, in_dim: int, out_dim: int, width: int = 48, num_blocks: int = 2):
         super().__init__()
         self.in_dim = in_dim
         self.out_dim = out_dim
@@ -35,13 +44,14 @@ class ResNetMLP(nn.Module):
                 for _ in range(num_blocks)
             ]
         )
+        self.norm_out = nn.LayerNorm(width)
         self.out_proj = nn.Linear(width, out_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.in_proj(x)
+        h = F.silu(self.in_proj(x))
         for block in self.blocks:
             h = h + block(h)
-        return self.out_proj(h)
+        return self.out_proj(self.norm_out(h))
 
     def flops_per_sample(self) -> float:
         flops = 2 * self.in_dim * self.width + 2 * self.width * self.out_dim
@@ -49,89 +59,65 @@ class ResNetMLP(nn.Module):
         return float(flops)
 
 
-class DenseNetMLP(nn.Module):
+class MultiScaleFourierMLP(nn.Module):
     """
-    Dense cross-layer skip MLP: every layer receives the concatenation of the
-    input and all previous layer outputs (`[x, h_0, ..., h_{l-1}] -> h_l`),
-    and the readout sees all concatenated features.
-    """
-
-    def __init__(self, in_dim: int, out_dim: int, growth_rate: int = 16, num_layers: int = 5):
-        super().__init__()
-        self.in_dim = in_dim
-        self.out_dim = out_dim
-        self.growth_rate = growth_rate
-        self.num_layers = num_layers
-
-        self.layers = nn.ModuleList()
-        curr_dim = in_dim
-        for _ in range(num_layers):
-            self.layers.append(nn.Linear(curr_dim, growth_rate))
-            curr_dim += growth_rate
-        self.out_proj = nn.Linear(curr_dim, out_dim)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        feats = [x]
-        for layer in self.layers:
-            h = F.silu(layer(torch.cat(feats, dim=-1)))
-            feats.append(h)
-        return self.out_proj(torch.cat(feats, dim=-1))
-
-    def flops_per_sample(self) -> float:
-        flops = 0
-        curr_dim = self.in_dim
-        for _ in range(self.num_layers):
-            flops += 2 * curr_dim * self.growth_rate
-            curr_dim += self.growth_rate
-        flops += 2 * curr_dim * self.out_dim
-        return float(flops)
-
-
-class GatedResNetMLP(nn.Module):
-    """
-    Strong baseline for noisy/distractor inputs:
-    Standard ResNetMLP preceded by learnable Hard-Concrete L0 gates on input groups/features.
+    Global multi-frequency baseline: gives a uniform ResNetMLP the exact same multi-scale
+    sinusoidal bank (`omega in {1, 2.5, 6.25}`) *everywhere* across 100% of samples.
+    Tests whether localized AMR gating beats simply adding global high-frequency features.
     """
 
     def __init__(
         self,
         in_dim: int,
         out_dim: int,
-        width: int = 48,
-        num_blocks: int = 4,
-        num_groups: int | None = None,
+        width: int = 36,
+        num_blocks: int = 2,
+        freqs: tuple[float, ...] = (1.0, 2.5, 6.25),
     ):
         super().__init__()
         self.in_dim = in_dim
-        self.num_groups = num_groups if num_groups is not None else in_dim
-        if in_dim % self.num_groups != 0:
-            raise ValueError("in_dim must be divisible by num_groups")
-        self.group_dim = in_dim // self.num_groups
-        self.input_gate = HardConcreteGate((self.num_groups,), init_prob=0.85)
-        self.backbone = ResNetMLP(in_dim=in_dim, out_dim=out_dim, width=width, num_blocks=num_blocks)
+        self.out_dim = out_dim
+        self.width = width
+        self.num_blocks = num_blocks
+        self.freqs = freqs
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        z = self.input_gate()  # (G,)
-        mask = z.repeat_interleave(self.group_dim).unsqueeze(0)
-        return self.backbone(x * mask), self.input_gate.expected_l0()
+        n_per = width // (len(freqs) + 1)
+        self.freq_projs = nn.ModuleList([nn.Linear(in_dim, n_per) for _ in freqs])
+        rem = width - n_per * len(freqs)
+        self.base_proj = nn.Linear(in_dim, rem)
 
-    def active_flops_per_sample(self) -> float:
-        was_training = self.training
-        self.eval()
-        with torch.no_grad():
-            n_active_groups = int((self.input_gate() > 0.0).sum().item())
-        if was_training:
-            self.train()
-        active_in = n_active_groups * self.group_dim
-        flops = 2 * active_in * self.backbone.width + 2 * self.backbone.width * self.backbone.out_dim
-        flops += self.backbone.num_blocks * (4 * self.backbone.width * self.backbone.width)
+        self.blocks = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(width),
+                    nn.Linear(width, width),
+                    nn.SiLU(),
+                    nn.Linear(width, width),
+                )
+                for _ in range(num_blocks)
+            ]
+        )
+        self.norm_out = nn.LayerNorm(width)
+        self.out_proj = nn.Linear(width, out_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        parts = [torch.sin(w * proj(x)) for w, proj in zip(self.freqs, self.freq_projs)]
+        parts.append(F.silu(self.base_proj(x)))
+        h = torch.cat(parts, dim=-1)
+        for block in self.blocks:
+            h = h + block(h)
+        return self.out_proj(self.norm_out(h))
+
+    def flops_per_sample(self) -> float:
+        flops = 2 * self.in_dim * self.width + 2 * self.width * self.out_dim
+        flops += self.num_blocks * (4 * self.width * self.width)
         return float(flops)
 
 
 class FlatMoE(nn.Module):
     """
-    Standard flat top-k Mixture-of-Experts MLP (conditional compute WITHOUT hierarchical
-    fractal subdivision or cross-layer DAG skips).
+    Standard flat top-k Mixture-of-Experts MLP (conditional compute with Switch load-balancing,
+    which encourages *uniform* expert load rather than nested coarse-to-fine AMR localization).
     """
 
     def __init__(
@@ -140,7 +126,7 @@ class FlatMoE(nn.Module):
         out_dim: int,
         num_experts: int = 6,
         top_k: int = 2,
-        expert_hidden: int = 32,
+        expert_hidden: int = 28,
         expert_depth: int = 2,
     ):
         super().__init__()
@@ -162,18 +148,16 @@ class FlatMoE(nn.Module):
         self.experts = nn.ModuleList(experts)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = self.router(x)  # (B, E)
+        logits = self.router(x)
         probs = F.softmax(logits, dim=-1)
-        topk_vals, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)  # (B, k)
+        topk_vals, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
         topk_weights = topk_vals / (topk_vals.sum(dim=-1, keepdim=True) + 1e-8)
 
-        # Compute all experts cleanly for small E, then gather top-k
-        expert_outs = torch.stack([exp(x) for exp in self.experts], dim=1)  # (B, E, out_dim)
+        expert_outs = torch.stack([exp(x) for exp in self.experts], dim=1)
         idx_exp = topk_idx.unsqueeze(-1).expand(-1, -1, self.out_dim)
-        selected = torch.gather(expert_outs, dim=1, index=idx_exp)  # (B, k, out_dim)
+        selected = torch.gather(expert_outs, dim=1, index=idx_exp)
         out = (selected * topk_weights.unsqueeze(-1)).sum(dim=1)
 
-        # Standard Switch-Transformer load-balancing auxiliary loss
         importance = probs.mean(dim=0)
         load = torch.zeros_like(importance)
         load.scatter_add_(

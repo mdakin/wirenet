@@ -1,295 +1,214 @@
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
 from wirenet import (
-    DenseNetMLP,
+    ConflictMonitor,
     FlatMoE,
-    GatedResNetMLP,
+    LocalizedZoomGate,
+    MultiScaleFourierMLP,
+    NeuralAMRNet,
     ResNetMLP,
-    WireDAG,
+    compute_error_kurtosis,
     count_parameters,
 )
 
 
-def test_function_preserving_recursive_subdivision():
-    """Subdividing depth 0->1 and 1->2 must preserve model outputs to numerical precision."""
+def test_exact_within_batch_conflict_matches_per_sample_backprop():
+    """
+    Verify ConflictMonitor's O(B*(D_in+D_out)) hook identity matches brute-force
+    sample-by-sample backpropagation to numerical precision across a multi-layer MLP.
+    """
+    torch.manual_seed(42)
+    net = nn.Sequential(
+        nn.Linear(6, 12),
+        nn.LayerNorm(12),
+        nn.SiLU(),
+        nn.Linear(12, 8),
+        nn.SiLU(),
+        nn.Linear(8, 2),
+    )
+    B = 16
+    x = torch.randn(B, 6)
+    y = torch.randn(B, 2)
+
+    # 1. Brute-force individual per-sample gradients
+    per_sample_grads = []
+    for i in range(B):
+        net.zero_grad()
+        li = F.mse_loss(net(x[i : i + 1]), y[i : i + 1])
+        li.backward()
+        gi = torch.cat(
+            [
+                p.grad.reshape(-1)
+                for m in net.modules()
+                if isinstance(m, nn.Linear)
+                for p in (m.weight, m.bias)
+                if p is not None and p.grad is not None
+            ]
+        )
+        per_sample_grads.append(gi)
+
+    G = torch.stack(per_sample_grads, dim=0)  # (B, P)
+    expected_sample_sq = float((G * G).sum(dim=1).mean().item())
+    g_mean = G.mean(dim=0)
+    expected_mean_sq = float((g_mean * g_mean).sum().item())
+    expected_ratio = 1.0 - expected_mean_sq / (expected_sample_sq + 1e-12)
+
+    # 2. Single-pass ConflictMonitor hook computation
+    net.zero_grad()
+    mon = ConflictMonitor(net, ema_decay=0.0)
+    pred = net(x)
+    err_sq = ((pred - y) ** 2).mean(dim=-1)
+    err_sq.mean().backward()
+    stats = mon.step(err_sq)
+    mon.remove()
+
+    assert abs(stats.mean_grad_norm_sq - expected_mean_sq) / (expected_mean_sq + 1e-8) < 1e-4
+    assert abs(stats.mean_sample_grad_norm_sq - expected_sample_sq) / (expected_sample_sq + 1e-8) < 1e-4
+    assert abs(stats.conflict_ratio - expected_ratio) < 1e-4
+
+
+def test_error_kurtosis_separates_gaussian_noise_from_localized_pocket():
+    """Homoscedastic Gaussian noise has kurtosis ~3.0; a 10% localized pocket has kurtosis >> 4.5."""
     torch.manual_seed(0)
-    model = WireDAG(in_dim=4, out_dim=1, num_nodes=3, state_dim=8, node_hidden=8, child_nodes=2)
+    noise = torch.randn(20_000) * 0.5
+    k_gauss = compute_error_kurtosis(noise ** 2)
+    assert 2.7 < k_gauss < 3.3, f"Expected Gaussian kurtosis ~3.0, got {k_gauss:.2f}"
+
+    # 10% localized sharp pocket + tiny smooth residual elsewhere
+    pocket_err = torch.randn(20_000) * 0.02
+    pocket_err[:2_000] = torch.randn(2_000) * 1.0
+    k_pocket = compute_error_kurtosis(pocket_err ** 2)
+    assert k_pocket > 15.0, f"Expected high localized kurtosis > 15, got {k_pocket:.2f}"
+
+
+def test_function_preserving_recursive_subdivision():
+    """Subdividing d=0 -> d=1 -> d=2 must preserve model outputs identically (0.0 jump)."""
+    torch.manual_seed(1)
+    model = NeuralAMRNet(in_dim=5, out_dim=2, coarse_width=16, refine_width=16, max_levels=2)
     model.eval()
-    x = torch.randn(16, 4)
+    x = torch.randn(24, 5)
 
     with torch.no_grad():
         y0 = model(x)
 
-    # Subdivide node 0 (depth 0 -> 1)
-    model.nodes[0].subdivide()
+    model.subdivide()
     model.eval()
     with torch.no_grad():
         y1 = model(x)
-    assert torch.allclose(y0, y1, atol=1e-6), f"Max diff after d=1 subdivide: {(y0 - y1).abs().max()}"
-    assert model.max_depth() == 1
+    assert torch.allclose(y0, y1, atol=1e-7), f"Max diff after d=1: {(y0 - y1).abs().max()}"
 
-    # Subdivide a child inside node 0 (depth 1 -> 2)
-    assert model.nodes[0].sub_dag is not None
-    model.nodes[0].sub_dag.nodes[0].subdivide()
+    model.subdivide()
     model.eval()
     with torch.no_grad():
         y2 = model(x)
-    assert torch.allclose(y0, y2, atol=1e-6), f"Max diff after d=2 subdivide: {(y0 - y2).abs().max()}"
-    assert model.max_depth() == 2
+    assert torch.allclose(y0, y2, atol=1e-7), f"Max diff after d=2: {(y0 - y2).abs().max()}"
+    assert model.num_refinement_levels == 2
 
 
-def test_gradients_flow_into_zero_init_subdag():
-    """Verify zero-init readout still allows full gradient flow into sub_dag and zoom_gate within 2 steps."""
-    torch.manual_seed(1)
-    model = WireDAG(in_dim=3, out_dim=1, num_nodes=3, state_dim=8, node_hidden=8, child_nodes=2)
+def test_decoupled_training_matches_nested_conditional_inference_and_skips_flops():
+    """
+    Verify:
+      1. Coarse parameters receive zero gradient from child refinement branches when detach_coarse=True.
+      2. Nested conditional early-exit inference matches training prediction identically.
+      3. Closing a parent gate g_1 == 0 skips BOTH refine_1 AND gate_2 / refine_2 FLOPs.
+    """
+    torch.manual_seed(2)
+    model = NeuralAMRNet(in_dim=4, out_dim=1, coarse_width=16, refine_width=16, max_levels=2)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    x = torch.randn(32, 3)
+    model.subdivide(opt)
+    model.subdivide(opt)
+
+    x = torch.randn(32, 4)
     y = torch.sin(x[:, :1] * 3.0)
 
-    # Warm up conflict stats
-    for _ in range(8):
+    # Take 3 steps so zero-init heads become non-zero
+    for _ in range(3):
         opt.zero_grad()
-        loss = ((model(x) - y) ** 2).mean()
+        loss, _ = model.compute_training_loss(x, y)
         loss.backward()
         model.update_conflict_stats()
         opt.step()
 
-    name, score = model.subdivide_highest_conflict(opt, max_depth=2, zoom_warmup_epochs=0)
-    assert name is not None and score > 0.0
-
-    # Two steps: step 1 wakes up sub_dag.readout, step 2 propagates into child nodes & zoom_gate
-    for _ in range(2):
-        opt.zero_grad()
-        pred, stats = model(x, return_stats=True)
-        loss = ((pred - y) ** 2).mean() + 1e-3 * stats.zoom_cost
-        loss.backward()
-        opt.step()
-
-    sub_node = next(n for n in model.nodes if n.is_subdivided)
-    assert sub_node.sub_dag is not None and sub_node.zoom_gate is not None
-    assert sub_node.sub_dag.readout.weight.abs().sum().item() > 0.0
-    assert sub_node.sub_dag.nodes[0].fc1.weight.grad is not None
-    assert sub_node.sub_dag.nodes[0].fc1.weight.grad.abs().sum().item() > 0.0
-    assert sub_node.zoom_gate.fc1.weight.grad is not None
-
-
-def test_conditional_zoom_skips_flops_at_eval():
-    """When zoom_gate outputs 0.0 on easy samples, active FLOPs must drop below total FLOPs."""
-    torch.manual_seed(2)
-    model = WireDAG(in_dim=2, out_dim=1, num_nodes=2, state_dim=8, node_hidden=8, child_nodes=3)
-    model.nodes[0].subdivide()
-    assert model.nodes[0].zoom_gate is not None
-    # Force zoom gate OFF everywhere
+    model.eval()
     with torch.no_grad():
-        model.nodes[0].zoom_gate.fc2.weight.zero_()
-        model.nodes[0].zoom_gate.fc2.bias.fill_(-10.0)
+        _, y_train_path = model.compute_training_loss(x, y)
+        y_infer_path, stats_open = model(x, return_stats=True)
+    assert torch.allclose(y_train_path, y_infer_path, atol=1e-6)
+
+    # Verify coarse gradients are completely independent of child heads
+    model.train()
+    opt.zero_grad()
+    loss_a, _ = model.compute_training_loss(x, y)
+    loss_a.backward()
+    g_coarse_a = model.coarse.in_proj.weight.grad.detach().clone()
+
+    with torch.no_grad():
+        model.levels[0].core.head.weight.mul_(5.0)
+    opt.zero_grad()
+    loss_b, _ = model.compute_training_loss(x, y)
+    loss_b.backward()
+    g_coarse_b = model.coarse.in_proj.weight.grad.detach().clone()
+    assert torch.allclose(g_coarse_a, g_coarse_b, atol=1e-7), "Coarse trunk leaked gradients from child!"
+
+    # Force Level-1 gate closed everywhere -> must skip Level-1 core AND Level-2 gate + core
+    with torch.no_grad():
+        assert model.levels[0].gate is not None
+        model.levels[0].gate.fc3.weight.zero_()
+        model.levels[0].gate.fc3.bias.fill_(-10.0)
 
     model.eval()
-    x = torch.randn(32, 2)
     with torch.no_grad():
-        _, stats = model(x, return_stats=True)
-    assert stats.zoom_rates["root.n0"] == 0.0
-    assert stats.active_flops < stats.total_flops
+        _, stats_closed = model(x, return_stats=True)
+
+    expected_min_flops = model.coarse.flops_per_sample() + model.levels[0].gate.flops_per_sample()
+    assert stats_closed.level_zoom_rates == [0.0, 0.0]
+    assert abs(stats_closed.active_flops - expected_min_flops) < 1e-4
+    assert stats_closed.active_flops < 0.45 * stats_open.max_flops
 
 
-def test_agg_modes_and_multi_port_inputs():
-    torch.manual_seed(3)
-    for agg_mode in ("sum", "concat"):
-        model = WireDAG(
-            in_dim=16,
-            out_dim=2,
-            num_nodes=4,
-            state_dim=8,
-            node_hidden=8,
-            num_input_ports=4,
-            agg_mode=agg_mode,
-        )
-        x = torch.randn(10, 16)
-        out, stats = model(x, return_stats=True)
-        assert out.shape == (10, 2)
-        assert stats.active_flops > 0
-        mat = model.get_topology_matrix()
-        assert mat.shape == (9, 9)
-
-
-def test_baselines_run_and_report_flops():
-    x = torch.randn(8, 16)
-    res = ResNetMLP(16, 1, width=24, num_blocks=2)
-    dense = DenseNetMLP(16, 1, growth_rate=12, num_layers=3)
-    gated = GatedResNetMLP(16, 1, width=24, num_blocks=2, num_groups=4)
-    moe = FlatMoE(16, 1, num_experts=4, top_k=2, expert_hidden=16)
-
-    assert res(x).shape == (8, 1) and res.flops_per_sample() > 0
-    assert dense(x).shape == (8, 1) and dense.flops_per_sample() > 0
-    g_out, g_l0 = gated(x)
-    assert g_out.shape == (8, 1) and g_l0.item() > 0 and gated.active_flops_per_sample() > 0
-    m_out, m_lb = moe(x)
-    assert m_out.shape == (8, 1) and m_lb.item() > 0 and moe.active_flops_per_sample() > 0
-    assert count_parameters(res) > 0
-
-
-def test_continual_novelty_expansion_zero_forgetting():
-    """Verify frozen fractal expansion preserves Task-0 outputs while adapting cleanly to Task-1."""
+def test_null_control_refuses_subdivision_on_pure_homoscedastic_noise():
+    """On an already-fit constant + IID Gaussian noise target, kurtosis ~3.0 must block subdivision."""
     torch.manual_seed(7)
-    model = WireDAG(in_dim=8, out_dim=4, num_nodes=3, state_dim=12, node_hidden=12, child_nodes=2)
-    model.set_gate_noise(0.0)
-
-    # Task 0 data around -3, Task 1 data around +3
-    x0 = torch.randn(128, 8) - 3.0
-    x1 = torch.randn(128, 8) + 3.0
-
-    # Capture Task 0 frontier activations and expand to depth 1
-    captured = model.capture_frontier_activations(x0)
-    model.eval()
+    model = NeuralAMRNet(in_dim=4, out_dim=1, coarse_width=16, max_levels=2)
     with torch.no_grad():
-        y0_before = model(x0)
+        model.coarse.head.weight.zero_()
+        model.coarse.head.bias.zero_()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
-    node_name, new_params = model.expand_frontier_for_new_task(
-        captured_activations=captured,
-        use_novelty_envelope=True,
-        num_prototypes=4,
-        lo_quantile=0.95,
-    )
-    assert node_name == "root.n2"
-    assert model.max_depth() == 1
-    assert len(new_params) > 0
-    # All previous parameters must be frozen
-    assert not model.readout.weight.requires_grad
-    assert not model.nodes[0].fc1.weight.requires_grad
-
-    # Train new child branch heavily on Task 1
-    opt = torch.optim.AdamW(new_params, lr=2e-2)
-    y1_target = torch.randint(0, 4, (128,))
-    for _ in range(15):
+    for _ in range(30):
+        x = torch.randn(512, 4)
+        y = torch.randn(512, 1) * 0.25  # pure unpredictable Gaussian noise
         opt.zero_grad()
-        loss = torch.nn.functional.cross_entropy(model(x1), y1_target)
+        loss, _ = model.compute_training_loss(x, y)
         loss.backward()
-        opt.step()
+        model.update_conflict_stats()
+        model.step_epoch()
 
-    # Check that Task 0 outputs on in-distribution samples are nearly untouched (zero forgetting)
-    # while Task 1 triggers high zoom rate
-    model.eval()
-    with torch.no_grad():
-        y0_after, stats0 = model(x0, return_stats=True)
-        _, stats1 = model(x1, return_stats=True)
-
-    # At lo_quantile=0.95, >=90% of x0 samples should skip the child completely
-    assert stats0.zoom_rates["root.n2"] <= 0.10
-    assert stats1.zoom_rates["root.n2"] >= 0.90
-    assert (y0_before - y0_after).abs().median().item() < 1e-6
-
-
-def test_fractal_binary_tree_depth_and_flops():
-    """Verify binary FractalTreeWireNet stays O(log2 T) depth and beats linear chain on active FLOPs."""
-    from wirenet import FractalTreeWireNet
-
-    torch.manual_seed(9)
-    chain = FractalTreeWireNet(in_dim=8, out_dim=4, state_dim=12, node_hidden=12, max_children=1)
-    tree = FractalTreeWireNet(in_dim=8, out_dim=4, state_dim=12, node_hidden=12, max_children=2)
-
-    # 7 distinct task clusters
-    centers = [torch.randn(8) * 4.0 for _ in range(7)]
-    xs = [torch.randn(64, 8) + c for c in centers]
-
-    chain.finish_current_task(xs[0], num_prototypes=4)
-    tree.finish_current_task(xs[0], num_prototypes=4)
-    for t in range(1, 7):
-        chain.spawn_child_for_new_task(xs[t], task_id=t)
-        chain.finish_current_task(xs[t], num_prototypes=4)
-        tree.spawn_child_for_new_task(xs[t], task_id=t)
-        tree.finish_current_task(xs[t], num_prototypes=4)
-
-    chain.eval()
-    tree.eval()
-    with torch.no_grad():
-        _, c_stats = chain(xs[6], return_stats=True)
-        _, t_stats = tree(xs[6], return_stats=True)
-
-    assert c_stats.max_depth == 6
-    assert t_stats.max_depth == 2  # 1 + 2 + 4 = 7 nodes -> depth 2!
-    assert t_stats.active_flops < c_stats.active_flops
-
-
-def test_prototree_task_free_split_and_revisit():
-    """Verify ProtoTreeNet discovers 3 regimes with zero boundary labels and ignores a revisit."""
-    from wirenet import ProtoTreeNet
-
-    torch.manual_seed(11)
-    model = ProtoTreeNet(
-        in_dim=12,
-        out_dim=4,
-        width=32,
-        lora_rank=4,
-        num_prototypes=4,
-        backbone_warmup_batches=12,
-        min_leaf_batches=15,
-        drift_patience=2,
-        lr=1.5e-2,
+    did_split = model.maybe_subdivide(
+        epoch=30,
+        optimizer=opt,
+        min_epochs_before_split=20,
+        min_conflict_ratio=0.75,
+        min_error_kurtosis=4.2,
     )
-
-    # 3 clearly separated regimes with conflicting class rules
-    centers = [torch.zeros(12), torch.zeros(12), torch.zeros(12)]
-    centers[0][0] = 5.0
-    centers[1][1] = 5.0
-    centers[2][2] = 5.0
-
-    def make_regime(idx: int, n: int = 256):
-        z = torch.randn(n, 12) * 0.4
-        x = z + centers[idx]
-        # Conflicting labels across regimes
-        if idx == 0:
-            y = ((z[:, 3] > 0).long() * 2 + (z[:, 4] > 0).long())
-        elif idx == 1:
-            y = ((z[:, 3] < 0).long() * 2 + (z[:, 4] > 0).long())
-        else:
-            y = ((z[:, 3] > 0).long() * 2 + (z[:, 4] < 0).long())
-        return x, y
-
-    r0 = make_regime(0)
-    r1 = make_regime(1)
-    r2 = make_regime(2)
-
-    # Stream: R0 -> R1 -> R0 (revisit!) -> R2 with ZERO boundary hints
-    for rx, ry in [r0, r1, r0, r2]:
-        n_epochs = 8 if (rx is not r0 or model.total_batches_seen == 0) else 4
-        for _ in range(n_epochs):
-            for s in range(0, rx.size(0), 64):
-                model.observe_batch(rx[s : s + 64], ry[s : s + 64])
-
-    model.freeze_active_leaf()
-    assert len(model.leaves) == 3, f"Expected 3 discovered leaves (no revisit duplicate), got {len(model.leaves)}"
-    assert model.revisit_batches > 0
-    assert model.router.height == 2  # ceil(log2(3)) = 2
-
-    model.eval()
-    with torch.no_grad():
-        for idx, (rx, ry) in enumerate([r0, r1, r2]):
-            acc = (model(rx).argmax(dim=-1) == ry).float().mean().item()
-            assert acc > 0.80, f"Regime {idx} accuracy too low: {acc:.2f}"
+    assert not did_split, f"Should NOT subdivide on pure Gaussian noise! Stats: {model.conflict_monitor.stats()}"
 
 
-def test_balanced_proto_router_log_scaling():
-    """Verify 16-leaf BalancedProtoRouter has exact height 4 and far fewer routing FLOPs than flat scan."""
-    from wirenet import BalancedProtoRouter, NoveltyEnvelope
+def test_gates_and_baselines_shapes_and_flops():
+    x = torch.randn(10, 8)
+    h = torch.randn(10, 16)
+    gate = LocalizedZoomGate(in_dim=8, feat_dim=16, hidden_dim=12, init_bias=-5.0)
+    g, z = gate(x, h)
+    assert (g == 0.0).all() and (z < 0.0).all()
 
-    torch.manual_seed(13)
-    envs = []
-    for k in range(16):
-        env = NoveltyEnvelope(in_dim=64, num_prototypes=10)
-        center = torch.zeros(64)
-        center[k * 4 : (k + 1) * 4] = 4.0
-        env.fit(torch.randn(100, 64) * 0.5 + center)
-        envs.append(env)
+    res = ResNetMLP(8, 1, width=24, num_blocks=2)
+    fmlp = MultiScaleFourierMLP(8, 1, width=24, num_blocks=2)
+    moe = FlatMoE(8, 1, num_experts=4, top_k=2, expert_hidden=16)
 
-    router = BalancedProtoRouter(summary_k=2)
-    router.rebuild(envs)
-    assert router.height == 4  # log2(16) == 4
-
-    x = torch.randn(64, 64) * 0.5
-    x[:, 0:4] += 4.0
-    leaf_ids, _, tree_flops = router.route(x, beam_width=1)
-    flat_flops = sum(e.flops_per_sample() for e in envs)
-    assert tree_flops < 0.25 * flat_flops
-    assert (leaf_ids == 0).float().mean().item() > 0.90
-
-
-
+    assert res(x).shape == (10, 1) and res.flops_per_sample() > 0
+    assert fmlp(x).shape == (10, 1) and fmlp.flops_per_sample() > 0
+    m_out, m_lb = moe(x)
+    assert m_out.shape == (10, 1) and m_lb.item() > 0 and moe.active_flops_per_sample() > 0
+    assert count_parameters(res) > 0

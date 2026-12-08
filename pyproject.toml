@@ -1,7 +1,7 @@
 [project]
 name = "wirenet"
 version = "0.1.0"
-description = "WireNet: Dynamic Sparse Micro-MLP DAGs with Function-Preserving Fractal Subdivision"
+description = "WireNet / Neural AMR: Manifold-Localized Neural Adaptive Mesh Refinement"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

@@ -1,210 +1,140 @@
-# WireNet: Idea, Intuition & Early Experimental Notes
+# Neural AMR: Manifold-Localized Adaptive Mesh Refinement in Neural Networks
 
-> **Status:** Early falsification stage (Experiment 01 complete). This document records the core hypothesis, visual architecture, honest baseline numbers, and open questions before scaling further.
-
----
-
-## 1. The Core Intuition
-
-Standard neural networks (MLPs, ResNets, Transformers) apply **uniform depth and uniform width everywhere**—every input feature and every sample flows through the exact same sequence of layers.
-
-**WireNet** explores an alternative inspired by two ideas working together:
-
-1. **Sparse Cross-Layer Wiring (DAG instead of strict layers):**
-   Instead of rigid layer-by-layer stacks, compute nodes sit in a Directed Acyclic Graph (`WireDAG`). Any node $j$ can read directly from *any* earlier node $i < j$ (including raw inputs), and any node can wire directly to the output. Simple features can exit in 0–1 hops while complex interactions traverse deeper chains.
-2. **Fractal / Recursive Node Subdivision (Neural Adaptive Mesh Refinement):**
-   Nodes are not fixed shallow units. Just like **Adaptive Mesh Refinement (AMR)** in physics—which starts with a coarse grid and recursively refines only cells with high local error—a capacity-starved node in WireNet can subdivide recursively ($d = 0 \to 1 \to 2 \to \dots$) into an internal sub-network (`SubDAG`), while preserving its coarse computation intact.
-
-![WireNet High-Level Concept](outputs/wirenet_concept.png)
+> **Status:** Clean Path-A reboot complete (`main` refocused on Neural Adaptive Mesh Refinement; earlier micro-DAG & continual-learning detour archived on `archive/continual-detour`). All claims below are backed by 3-seed falsification experiments (`experiments/01_multiscale_probe.py`) and unit-tested mathematical invariants (`tests/test_wirenet.py`).
 
 ---
 
-## 2. Minimal Mathematical Formulation
+## 1. Motivation & Where This Sits in the Literature
 
-### A. Decoupled Wire Gating (`src/wirenet/dag.py`)
-Every potential wire $i \to j$ ($i < j$) combines two gates:
-$$\alpha_{i \to j}(x) = \underbrace{z_{i \to j}}_{\text{static } L_0 \text{ topology}} \cdot \underbrace{r_{i \to j}(x)}_{\text{dynamic input gate}}$$
-- **$z_{i \to j} \in [0, 1]$** (`HardConcreteGate`): static structural gate trained with a differentiable expected-$L_0$ penalty so unused wires can prune cleanly to exact `0.0` with **zero hardcoded pruning fractions**.
-- **$r_{i \to j}(x) = \sigma(h_i \cdot k_{i \to j} + b_{i \to j})$**: lightweight input-conditioned routing weight modulating how strongly an active wire fires for a given sample $x$.
+Standard neural networks (MLPs, ResNets, Transformers) apply **uniform depth, uniform width, and uniform spectral bandwidth everywhere**. Whether a sample lies in a flat, smooth region covering 85% of the domain or right on a stiff shock front / sharp singularity covering 3% of the domain, it pays the exact same FLOPs and shares the exact same global weights.
 
-### B. Non-Destructive Fractal Subdivision (`src/wirenet/fractal.py`)
-When a leaf node $v$ exhibits high **gradient directional conflict**—$\text{Var}(g) = \mathbb{E}[\|g\|^2] - \|\mathbb{E}[g]\|^2$, meaning different samples pull the same weights in opposing directions—it subdivides *without* destroying its learned function:
-$$y_v(x) = f_{\text{coarse}}(x) + g_v(x) \cdot \text{SubDAG}_v(x)$$
-- `SubDAG_v` is itself a full `WireDAG` whose readout is **zero-initialized**, so subdivision causes an exact `0.0` loss jump (verified to `< 1e-6` in `tests/test_wirenet.py`).
-- **$g_v(x) \in [0, 1]$** (`ConditionalZoomGate`) is an input-conditioned Hard-Concrete gate. At evaluation time, samples with $g_v(x) = 0.0$ **literally skip executing `SubDAG_v`**, saving active FLOPs.
-- Any leaf inside `SubDAG_v` can subdivide again recursively ($d = 2, 3, \dots$).
+Three existing paradigms address parts of this problem, leaving a clear gap:
 
----
+1. **Classical Spatial AMR & Grid/Octree INRs** (*Berger & Oliger 1984*, *ACORN*, *Instant-NGP*):
+   Subdivide space recursively where error is high, **but partition ambient coordinates via $2^D$ trees**. This works in 2D/3D ($2^2 = 4, 2^3 = 8$), and collapses in $D = 12+$ ($2^{12} = 4,096$ cells at depth 1; $16.7\text{M}$ cells at depth 2—useless for 12D robot contact dynamics, high-D PDEs, or noisy state spaces).
+2. **Dynamic Network Growth** (*Net2Net*, *GradMax*, *Firefly*):
+   Start small and grow neurons/layers when gradient bottlenecks appear, **but grow uniformly**—every easy input pays the newly added FLOPs forever.
+3. **Flat Conditional Compute** (*Top-$k$ MoE*, *Mixture-of-Depths*):
+   Pre-allocate fixed expert capacity upfront and rely on **load-balancing losses that force uniform routing**—the exact opposite of AMR, where 85–95% of smooth states *should* exit cheaply at depth 0 while 2–15% stiff/singular states zoom 1–2 levels deeper.
+4. **Spectral Bias Isolation:**
+   Standard MLPs exhibit strong low-frequency spectral bias. Injecting high-frequency features *globally* (e.g., global Fourier/SIREN layers) costs dense FLOPs everywhere and severely overfits high-dimensional noise across smooth regions.
 
-## 3. Experiment 01: Multi-Scale & Mixed-Depth Falsification Probe
+**Neural AMR (`NeuralAMRNet`)** bridges dynamic growth and localized conditional compute: it starts as a compact, low-frequency coarse residual network ($d = 0$) and **autonomously grows nested, high-frequency local refinement levels ($d = 1, 2, \dots$) directly on high-error manifolds in arbitrary dimension $D$**.
 
-Before testing on large datasets, we built a fast 3-seed falsification suite (`experiments/01_multiscale_probe.py`) against strong flat baselines (**`ResNetMLP`**, **`DenseNetMLP`**, **`GatedResNetMLP`** with $L_0$ input gates, and **`FlatMoE`**):
+![Neural AMR High-Level Concept](outputs/wirenet_concept.png)
 
-- **Task 1A (2D Multi-Scale AMR):** Smooth global background across $[-1, 1]^2$, plus a localized Level-1 high-frequency bump and a nested Level-2 sharp pocket inside it.
-- **Task 1B (16D Mixed-Depth + Noise):** Group 0 (4D shallow linear), Groups 1–2 (8D deep regime-dependent nonlinear interaction), Group 3 (4D pure high-variance Gaussian noise, $\sigma = 1.5$).
-
-### Task 1A Results (3-Seed Mean ± Std)
-
-| Model | Params | Active FLOPs | Test MSE | Notes |
-| :--- | ---: | ---: | ---: | :--- |
-| `ResNetMLP (Small)` | 1,841 | 3,320 | `0.00341 ± 0.00193` | Uniform 2-block ResNet |
-| **`ResNetMLP (Med)`** | **5,617** | **10,584** | **`0.00150 ± 0.00021`** | **Best overall** |
-| `DenseNetMLP` | 5,283 | 10,344 | `0.00721 ± 0.00135` | Fixed all-to-all concat skips |
-| `FlatMoE (6×24, top-2)` | 4,860 | 3,040 | `0.01172 ± 0.00276` | Flat conditional compute |
-| `WireDAG Static (Sum)` | 3,653 | 7,200 | `0.01188 ± 0.00259` | Wires `21/21` (no subdiv) |
-| `Fractal WireDAG (d≤2, Sum)` | 5,161 | 9,692 | `0.00560 ± 0.00263` | Wires `15/15`, Zoom `97.2%` |
-| `Fractal WireDAG (d≤2, Concat)` | 8,163 | 13,354 | `0.00247 ± 0.00162` | Wires `15/15`, Zoom `80.7%` |
-
-![Task 1A Diagnostic Plot](outputs/exp01_task1a_multiscale_amr.png)
-
-### Task 1B Results (3-Seed Mean ± Std)
-
-| Model | Params | Active FLOPs | Test MSE | Notes |
-| :--- | ---: | ---: | ---: | :--- |
-| **`ResNetMLP (Matched)`** | **7,441** | **14,160** | **`0.25035 ± 0.02328`** | **Best overall** |
-| `GatedResNetMLP (4-Group L0)` | 7,445 | 14,160 | `0.26550 ± 0.02774` | Gates `[1, 1, 1, 1]` |
-| `DenseNetMLP` | 6,837 | 13,452 | `0.29573 ± 0.02322` | — |
-| `FlatMoE (6×28, top-2)` | 8,004 | 5,232 | `0.59746 ± 0.04795` | — |
-| `Fractal WireDAG (K=1)` | 6,223 | 11,955 | `0.39383 ± 0.02475` | Wires `15/15`, Zoom `100%` |
-| `Fractal WireDAG (K=4, Sum)` | 6,505 | 12,733 | `0.44338 ± 0.07564` | Wires `30/30`, Zoom `99.0%` |
-| `Fractal WireDAG (K=4, Concat)` | 13,644 | 25,502 | `0.28515 ± 0.03287` | Wires `30/30`, Zoom `99.3%` |
-
-![Task 1B Diagnostic Plot](outputs/exp01_task1b_mixed_depth.png)
+*(Why we dropped the earlier `WireDAG` micro-MLP wiring: Experiment 01 on the archived branch showed that fragmenting a network into narrow 12D micro-MLPs with $L_0$-gated cross-layer wires pays a heavy rank-bottleneck tax compared to a clean pre-norm residual stream, which already provides 0-hop skip highways for free.)*
 
 ---
 
-## 4. Honest Takeaways & What We Learned
+## 2. Mathematical Formulation (Four Core Mechanisms)
 
-1. **Plain `ResNetMLP` won both tasks.** On smooth IID regression at this scale, a single wide residual stream (`width=36–40`) beats fragmented micro-MLPs (`state_dim=12–14`) per parameter and per FLOP.
-2. **Non-destructive subdivision works mechanically:** Subdividing cut `WireDAG`'s Task 1A MSE by >2× (`0.0119 → 0.0056` in `sum`, `0.00247` in `concat`) with zero loss shock, outperforming both `DenseNetMLP` and `FlatMoE`.
-3. **Why the zoom gate didn't localize (`AvgZoom = 80–100%`):** Because `coarse_net` kept training jointly with `sub_dag`, the two co-adapted across the *entire* domain—offloading smooth background signal into `sub_dag` so `zoom_gate` could no longer turn off on the smooth 80% region.
-4. **Why no wires pruned (`30/30` active):** The $L_0$ penalty (`4e-4` to `1.5e-3`) was too weak relative to `MSE = 0.25` and `init_prob = 0.85` to push any wire gate below `0.5` in 90 epochs (even `GatedResNetMLP` kept `[1, 1, 1, 1]`).
-5. **Width-fragmentation tax:** Narrow 12D micro-MLPs in `sum` mode create bottlenecks; `concat` mode recovered substantial accuracy (`0.0056 → 0.00247` on 1A; `0.443 → 0.285` on 1B) at higher FLOP cost.
+At refinement depth $L$, `NeuralAMRNet` (`src/wirenet/amr.py`) represents:
+$$\hat{y}_L(x) = f_0(x) + \sum_{d=1}^{L} G_d(x) \cdot \Delta f_d\big(x, h_{d-1}(x)\big), \qquad G_d(x) = \prod_{k=1}^{d} g_k\big(x, h_{k-1}(x)\big)$$
 
----
+Naïve neural subdivision fails due to four subtle traps (which we hit and diagnosed):
+1. Measuring gradient variance *across* steps on batch-averaged gradients cancels within-batch opposing pulls by $1/B$.
+2. Uniform homoscedastic noise also produces opposing gradients, causing naïve conflict triggers to hallucinate splits on pure IID noise.
+3. Joint end-to-end training lets $f_0$ and $\Delta f_1$ **co-adapt** across smooth regions, preventing gates from shutting off; conversely, penalizing $g_d$ directly before a zero-initialized $\Delta f_d$ locks onto high-frequency phases causes a **chicken-and-egg deadlock** where gates close over the sharpest pockets first.
+4. In high-D noisy spaces ($D = 12$), deep AMR pockets contain fewer training samples ($N_d = p_d N$), so projecting raw noisy coordinates directly into high-frequency $\sin(\omega_d W x)$ overfits distractor dimensions.
 
-## 5. Experiment 02B: Continual Learning via Fractal Subdivision (NO Task ID)
+Here is how `NeuralAMRNet` resolves all four from first principles:
 
-To test where recursive fractal subdivision genuinely beats monolithic ResNets, we pivoted to **4-task sequential domain-incremental continual learning** (`experiments/02_continual_fractal.py`, 3 seeds, **NO task ID at test time**).
+### A. Single-Pass Within-Batch Gradient Conflict + Kurtosis Trigger (`src/wirenet/conflict.py`)
+For any linear layer $z_i = W a_i + b$ evaluated on a batch of $B$ samples with backpropagated output sensitivities $u_i = \partial \mathcal{L} / \partial z_i$, sample $i$'s effective parameter gradient $v_i = B\,(u_i a_i^T, u_i)$ satisfies $\frac{1}{B}\sum_{i=1}^B v_i = (\nabla_W \mathcal{L}, \nabla_b \mathcal{L}) = \bar{g}$, and its exact squared norm is:
+$$\|v_i\|_2^2 = B^2 \|u_i\|_2^2 \left(\|a_i\|_2^2 + \mathbb{I}[\text{bias}]\right)$$
+Via lightweight tensor hooks ($O(B(D_{\text{in}} + D_{\text{out}}))$ overhead, verified to `< 1e-4` against per-sample backprop in `tests/test_wirenet.py`), the active frontier tracks:
+1. **Directional Conflict Ratio:**
+   $$\rho_{\text{conflict}} = 1 - \frac{\|\bar{g}\|_2^2}{\frac{1}{B}\sum_{i=1}^B \|v_i\|_2^2 + \varepsilon} \in [0, 1]$$
+   Low during coherent global descent; approaches `1.0` when opposing sample pulls cancel out.
+2. **Residual Error Kurtosis (Noise Immunity):**
+   $$\kappa_{\text{err}} = \frac{\mathbb{E}[r_i^4]}{\big(\mathbb{E}[r_i^2]\big)^2}$$
+   For any 1D homoscedastic Gaussian noise $r_i \sim \mathcal{N}(0, \sigma^2)$ (independent of $\sigma$ and $D$), $\kappa_{\text{err}} \equiv \mathbf{3.0}$. For a localized multi-scale pocket covering fraction $p$ of the manifold, $\kappa_{\text{err}} \sim 1/p \gg 3.0$.
+   **Trigger Rule:** Subdivide $d \to d+1$ only when $\rho_{\text{conflict}} \ge 0.78$ **and** $\kappa_{\text{err}} \ge 4.2$—requiring **zero hardcoded split epochs or pruning quotas**.
 
-### Mechanism (`fractal_readout=True` + `NoveltyEnvelope` + Cross-Level `raw_x` Skip)
-1. Train root `WireDAG` on Task 0, then **freeze all Task 0 weights** and fit a tiny frozen K-prototype familiarity detector ([`NoveltyEnvelope`](src/wirenet/gates.py)) on Task 0's raw inputs (storing zero raw samples—only $K \times (d+1)$ floats).
-2. When Task $t \ge 1$ arrives, subdivide the active frontier readout node ($d \to d+1$):
-   $$y_d(x) = y_{d-1}(x) + m_{\text{novel}}^{(d-1)}(x) \cdot g_{\text{learned}}^{(d-1)}(x) \cdot \text{SubDAG}_d\big([a_{d-1}, x]\big)$$
-   - Familiar Task $0 \dots t-1$ inputs hit $m_{\text{novel}} \approx 0$, **exiting early at shallower fractal depth** (zero weight overwrite, fewer FLOPs).
-   - Novel Task $t$ inputs zoom into `SubDAG_d`, reusing frozen parent features $a_{d-1}$ plus uncompressed $x$ while writing an unconstrained residual directly in logit space (`fractal_readout=True`, eliminating depth rank attenuation).
+### B. Decoupled Multi-Resolution Supervision + Neural A-Posteriori Error Gating (`src/wirenet/gates.py`)
+Each coarse level optimizes global error independently via stop-gradient decoupling ($\text{sg}(\hat{y}_{d-1}), \text{sg}(h_{d-1})$), so $f_0$ never offloads smooth background work onto finer levels.
 
-### Benchmark 2A: 4-Regime 16D Classification (Conflicting Nonlinear Rules, 3 Seeds)
+Instead of driving $g_d$ via $\Delta f_d$ before $\Delta f_d$ converges, `LocalizedZoomGate` trains as a **self-supervised neural a-posteriori error estimator** (analogous to Berger-Oliger / Zienkiewicz-Zhu error indicators in PDEs), predicting via `pos_weight=2.0` binary cross-entropy whether parent squared residual exceeds $\tau_{\text{refine}} = 1.65$ times the active-region parent EMA MSE:
+$$e_{d-1, i} > 1.65 \, \bar{e}_{d-1 \mid G_{d-1} > 0}, \qquad g_d(x) = \text{clamp}\big(2\sigma(z_d(x)) - 1,\; 0.0,\; 1.0\big)$$
+- **Exact `0.0` Conditional Skip:** Whenever $z_d(x) \le 0$ (weighted error probability $\le 1/3$), $g_d(x) = \mathbf{0.0}$ identically. At inference, samples with $g_d(x) = 0$ exit immediately—skipping $\Delta f_d$ **and** all deeper gates/cores $d+1 \dots L$.
+- **$\chi_1^2$ Homoscedastic Noise Floor:** For Gaussian background noise, $\mathbb{P}(\chi_1^2 > 1.65) = 0.199 < 1/3$, so the Bayes-optimal gate logit is negative ($g_d^*(x) = 0.0$) on noisy smooth regions while staying smoothly open across nodal zero-crossings inside oscillatory pockets.
 
-| Model | Replay | Params | Active FLOPs | Final Avg Acc | Forgetting | Per-Task `[T0 / T1 / T2 / T3]` |
-| :--- | :---: | ---: | :---: | ---: | ---: | :--- |
-| `ResNetMLP (Seq Fine-Tune)` | `0%` | 18,244 | `35.3K` | `41.88 ± 0.69%` | `60.42%` | `[23.8 / 21.3 / 31.6 / 90.9]` |
-| `ResNetMLP + EWC` | `0%` | 18,244 | `35.3K` | `43.81 ± 1.61%` | `58.06%` | `[27.6 / 25.7 / 31.5 / 90.4]` |
-| **`Fractal WireNet (Novelty Zoom)`** | **`0%`** | **14,336** | **`9.9K → 28.2K`** | **`67.77 ± 1.79%`** | **`2.81%`** | **`[79.0 / 69.5 / 54.9 / 67.7]`** |
-| `ResNetMLP + Replay (2%)` | `2%` | 18,244 | `35.3K` | `55.35 ± 0.90%` | `40.06%` | `[38.7 / 47.9 / 46.1 / 88.7]` |
-| `ResNetMLP + EWC + Replay (2%)` | `2%` | 18,244 | `35.3K` | `60.92 ± 2.83%` | `31.92%` | `[40.8 / 60.0 / 54.1 / 88.7]` |
-| `Fractal WireNet + Replay (2%)` | `2%` | 14,987 | `10.3K → 29.4K` | `67.17 ± 1.78%` | `2.31%` | `[78.4 / 69.4 / 54.6 / 66.3]` |
-| *`ResNetMLP (Joint Oracle Ceiling)`* | *`100%`* | *18,244* | *`35.3K`* | *`86.23 ± 0.77%`* | *`0.00%`* | *`[83.3 / 86.3 / 85.4 / 89.9]`* |
-
-### Benchmark 2B: Real Handwritten Digits (64D, 10 Classes, 4 Sequential Domains, 3 Seeds)
-*(Sequential domains: Upright $\to$ $90^\circ$ Rotated $\to$ $180^\circ$ Rotated $\to$ Contrast-Inverted; evaluated combined with NO task ID)*
-
-| Model | Replay | Params | Active FLOPs | Final Avg Acc | Forgetting | Per-Task `[Up / R90 / R180 / Inv]` |
-| :--- | :---: | ---: | :---: | ---: | ---: | :--- |
-| `ResNetMLP (Seq Fine-Tune)` | `0%` | 44,842 | `87.9K` | `35.98 ± 0.92%` | `80.77%` | `[ 4.1 / 15.7 / 27.4 / 96.7]` |
-| `ResNetMLP + EWC` | `0%` | 44,842 | `87.9K` | `36.02 ± 0.89%` | `80.69%` | `[ 4.2 / 15.7 / 27.6 / 96.6]` |
-| **`Fractal WireNet (Novelty Zoom)`** | **`0%`** | **31,992** | **`23.5K → 71.0K`** | **`89.15 ± 0.70%`** | **`3.90%`** | **`[90.4 / 90.9 / 82.4 / 92.8]`** |
-| `ResNetMLP + Replay (3%)` | `3%` | 44,842 | `87.9K` | `83.39 ± 0.52%` | `17.43%` | `[69.1 / 78.2 / 89.1 / 97.1]` |
-| `ResNetMLP + EWC + Replay (3%)` | `3%` | 44,842 | `87.9K` | `83.46 ± 0.57%` | `17.33%` | `[69.3 / 78.2 / 89.2 / 97.1]` |
-| **`Fractal WireNet + Replay (3%)`** | **`3%`** | **34,371** | **`25.0K → 75.7K`** | **`89.98 ± 0.48%`** | **`2.57%`** | **`[91.2 / 93.1 / 82.3 / 93.3]`** |
-| *`ResNetMLP (Joint Oracle Ceiling)`* | *`100%`* | *44,842* | *`87.9K`* | *`96.54 ± 0.50%`* | *`0.00%`* | *`[96.6 / 96.3 / 96.7 / 96.6]`* |
-
-![Experiment 02B Continual Learning Results](outputs/exp02_continual_fractal.png)
-
-### Key Takeaways from Experiment 02B
-- On real 64D handwritten digits with **0% replay and no task ID**, `Fractal WireNet` reached **`89.15%` avg accuracy (`3.9%` forgetting)**—beating `ResNetMLP + EWC` by **`+53.1%`** and beating `ResNetMLP + EWC + 3% Replay` (`83.46%`).
-- However, this immediately raised a critical ablation question: *How much of that win comes from fractal residual reuse vs. simply routing between independent frozen MLPs using `NoveltyEnvelope`?*
+### C. Function-Preserving Subspace-Inherited Wavelets (`src/wirenet/amr.py`)
+Each `RefinementCore` at depth $d \ge 1$ pairs smooth parent-context features with dyadically scaled sinusoidal wavelets ($\omega_d = 2.5^d$) built primarily from the **parent's denoised representation $h_{d-1}$** plus a small-init raw-$x$ skip:
+$$h_{\text{freq}} = \sin\!\Big(\omega_d \big(W_{fh}\, \text{sg}(h_{d-1}) + W_{fx}\, x\big)\Big), \qquad h_{\text{ctx}} = \text{SiLU}\big(W_x x + W_h\, \text{sg}(h_{d-1})\big)$$
+Inheriting $h_{d-1}$ (which was denoised on 100% of $N$ training samples at $d=0$) lets deep pockets with $N_d = p_d N$ samples resolve high-frequency shockwaves without overfitting distractor noise dimensions. Zero-initializing the output head guarantees an **exact `0.0` function jump** (`< 1e-7`) upon subdivision.
 
 ---
 
-## 6. Experiment 03: Killer Ablation (Fractal Reuse vs. Independent Prototype Ensemble & 8-Task Tree Scaling)
+## 3. Falsification Benchmarks & 3-Seed Results (`experiments/01_multiscale_probe.py`)
 
-To answer that honestly, `experiments/03_transfer_and_tree.py` (3 seeds, real 64D handwritten digits, NO task ID) tested:
-- **Benchmark 3A (Few-Shot Forward Transfer):** `T0` Upright (`1,347` samples) $\to$ `T1` Noisy (`60` samples) $\to$ `T2` Shifted (`60` samples) $\to$ `T3` Inverted (`60` samples).
-- **Benchmark 3B (8-Task Scaling):** 8 sequential digit domains (`Upright, Rot-90, Rot-180, Rot-270, Invert, Inv-R90, H-Flip, NoisyShift`), comparing Linear Chain ($O(T)$) vs. Balanced Binary Fractal Tree ($O(\log T)$) vs. `IndependentPrototypeEnsemble` (plain independent 2-layer MLPs routed by `argmin` over `NoveltyEnvelope` prototypes—**zero** fractal recursion, **zero** parent reuse).
+We evaluated `NeuralAMRNet` across 3 seeds (`[0, 1, 2]`) against uniform **`ResNetMLP`** scaling curves (Small / Med / Large), **`MultiScaleFourierMLP`** (applying the exact same frequencies `{1.0, 2.5, 6.25}` *globally everywhere*), **`FlatMoE`** (top-2 conditional compute with Switch load-balancing), **Classical Spatial Partitioning** (`CART / KD-Tree`), and single-factor ablations.
 
-### Benchmark 3A: Few-Shot Forward-Transfer Ablation (3 Seeds)
+### Benchmark 1A: 2D Multi-Scale Adaptive Mesh Regression
+Smooth global wave across $[-1, 1]^2$ + localized Level-1 high-frequency bump around `(0.35, 0.30)` + nested Level-2 sharp pocket around `(0.42, 0.36)` (`4,000` train / `2,000` test).
 
-| Model | Params | Avg FLOPs | All-4 Avg Acc | Few-Shot `T1–T3` | Forgetting | Per-Task `[Up / Noisy / Shift / Inv]` |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| `ResNetMLP + EWC (0% Replay)` | 35,206 | `68.9K` | `23.28 ± 0.05%` | `30.99%` | `82.89%` | `[ 0.1 /  0.3 /  8.0 / 84.7]` |
-| `ResNetMLP + EWC + Replay (3%)` | 35,206 | `68.9K` | `76.17 ± 1.83%` | `75.19%` | `13.04%` | `[79.1 / 65.6 / 74.4 / 85.6]` |
-| **`Independent Proto-Gated Ensemble`** | **36,904** | **`26.9K`** | **`83.61 ± 0.24%`** | **`79.98%`** | **`0.74%`** | **`[94.5 / 73.6 / 78.8 / 87.5]`** |
-| `Fractal Tree (ResLogit Only)` | 21,856 | `32.0K` | `75.56 ± 0.52%` | `69.43%` | `3.63%` | `[93.9 / 66.3 / 69.6 / 72.4]` |
-| `Fractal Tree (Full: Res+ParentFeat)` | 23,884 | `33.6K` | `73.07 ± 1.32%` | `66.32%` | `4.94%` | `[93.3 / 62.7 / 64.5 / 71.8]` |
+| Model | Params | Active FLOPs (Max) | Test MSE (3 Seeds) | Autonomous Mesh / Notes |
+| :--- | ---: | ---: | :--- | :--- |
+| `ResNetMLP (Small)` | 1,881 | `3,320` (`3,320`) | `0.00155 ± 0.00038` | Spectral bias stalls on pocket |
+| `ResNetMLP (Med)` | 5,689 | `10,584` (`10,584`) | `0.00114 ± 0.00012` | Uniform dense baseline |
+| `ResNetMLP (Large)` | 11,545 | `21,944` (`21,944`) | `0.00123 ± 0.00025` | 6.6× FLOPs, still spectrally limited |
+| `FlatMoE (6×26, top-2)` | 4,860 | `3,040` (`9,120`) | `0.00937 ± 0.00258` | Load-balancing prevents focal zoom |
+| `MultiScaleFourierMLP (Global)` | 5,689 | `10,584` (`10,584`) | `0.00046 ± 0.00028` | Global high-freq everywhere |
+| `NeuralAMR (Ablation: Co-Adapted)` | 9,623 | `5,707` (`17,561`) | `0.00085 ± 0.00043` | No detach; `d2` fails to open (`0.0%`) |
+| `NeuralAMR (Ablation: Uniform g=1)` | 9,215 | `16,840` (`16,840`) | `0.00033 ± 0.00007` | No early exit (`100%` open everywhere) |
+| **`NeuralAMR (Self-Refining d≤2)`** | **11,229** | **`5,540`** (`20,520`) | **`0.00044 ± 0.00008`** | **`Lvls: 2.0` (`d1: 5.4%, d2: 0.6%`) — `3.7×` FLOP compression** |
 
-### Benchmark 3B: 8-Task Continual Scaling (3 Seeds, NO Task ID)
+![Benchmark 1A 2D Multi-Scale AMR Diagnostics](outputs/exp01_task1a_multiscale_amr.png)
 
-| Model | Params | Avg FLOPs | 8-Task Avg Acc | Forgetting | Depth (`Max/Avg`) |
-| :--- | ---: | ---: | ---: | ---: | :---: |
-| `ResNetMLP (Seq Fine-Tune)` | 63,462 | `124.8K` | `30.21 ± 1.69%` | `74.97%` | `0 / 0.0` |
-| `ResNetMLP + EWC (0% Replay)` | 63,462 | `124.8K` | `30.42 ± 1.59%` | `74.75%` | `0 / 0.0` |
-| `ResNetMLP + EWC + Replay (3%)` | 63,462 | `124.8K` | `81.56 ± 0.58%` | `16.21%` | `0 / 0.0` |
-| **`Independent Proto-Gated Ensemble`** | **73,808** | **`39.2K`** | **`93.21 ± 0.03%`** | **`1.45%`** | **`0 / 0.0`** |
-| `Fractal WireNet — Linear Chain` | 42,864 | `57.6K` | `77.45 ± 0.34%` | `2.99%` | `7 / 3.4` |
-| `Fractal WireNet — Binary Tree` | 42,864 | `50.8K` | `83.04 ± 0.30%` | `1.90%` | `3 / 1.5` |
-| *`ResNetMLP (Joint 8-Task Oracle)`* | *63,462* | *`124.8K`* | *`95.70 ± 0.11%`* | *`0.00%`* | *`0 / 0.0`* |
-
-![Experiment 03 Ablation and 8-Task Tree Scaling](outputs/exp03_transfer_and_tree.png)
+**What happened on 1A:**
+- Starting from a `3.3K`-FLOP coarse trunk, `NeuralAMRNet` autonomously detected localized bottlenecks at **epoch 25** (`conflict_ratio = 0.993, kurtosis = 25.1`) and **epoch 50** (`conflict_ratio = 0.995, kurtosis = 4.34`), carving a nested 2-level spatial mesh directly over `(0.35, 0.30)` and `(0.42, 0.36)` (Panel 2 above).
+- It achieved **`2.6×` lower MSE than `ResNetMLP (Med)` at `1.9×` fewer Active FLOPs** (`0.00044` @ `5.5K` vs. `0.00114` @ `10.6K`), **`2.8×` lower MSE than `ResNetMLP (Large)` at `4.0×` fewer FLOPs**, and matched `MultiScaleFourierMLP` (`0.00046` @ `10.6K`) at **half the Active FLOPs** and `3.5×` lower seed variance.
+- Compared to the archived micro-DAG `Fractal WireDAG` on the exact same task (`0.00560` MSE @ `9,692` FLOPs, `97.2%` zoom), removing micro-DAG width fragmentation and fixing co-adaptation reduced Test MSE by **`12.7×`** at **`43%` fewer Active FLOPs**.
 
 ---
 
-## 7. Honest Scientific Verdict (After Experiments 01–03)
+### Benchmark 1B: 12D Curved Oblique Shock / Contact Manifold + 4D Distractor Noise
+8 physical state dimensions + **4 pure high-variance Gaussian noise dimensions** ($\sigma = 1.2$). Smooth free-flight potential everywhere, plus a Level-1 boundary layer (`~18%` volume) and nested Level-2 stiff shock core (`~4.5%` volume) along a **curved oblique hypersurface** $\phi(x) = u_1^T x_{1:8} + 0.4(u_2^T x_{1:8})^2 - 0.35 = 0$ (`6,000` train / `2,000` test).
 
-1. **Binary tree branching beat linear chaining (`83.0%` vs `77.5%`, fewer FLOPs)**—confirming $O(\log T)$ tree depth scales much better than $O(T)$ linear chaining.
-2. **However, `IndependentPrototypeEnsemble` decisively beat `FractalTreeWireNet` on BOTH 3A (`83.6%` vs `73.1%`) and 3B (`93.2%` vs `83.0%`) at fewer active FLOPs and lower forgetting.**
-3. **What actually caused the win in Exp 02B:** Freezing per-task modules + K-prototype familiarity routing (`NoveltyEnvelope`) drove almost all of the gain over EWC/Replay. Nesting neural sub-DAGs residually inside frozen parents from *different* domains actually hurt via **negative transfer** (children had to undo confident wrong parent logits) and cascading partial `m_novel` routing errors.
-4. **Where hierarchical/fractal ideas could still genuinely win (if revisited later):**
-   - **Coarse-to-fine label taxonomies** (e.g., parent predicts coarse superclass, children refine fine subclasses—strictly positive transfer rather than conflicting pixel shifts).
-   - **Hierarchical prototype routing ($O(\log T)$ tree lookup) over flat independent experts** when scaling to hundreds/thousands of domains where linear prototype search becomes slow.
-   - **Shared frozen backbone + tiny low-rank / adapter deltas** when total parameter budget cannot grow linearly with independent full MLPs.
+| Model | Params | Active FLOPs (Max) | Test MSE (3 Seeds) | Autonomous Mesh / Notes |
+| :--- | ---: | ---: | :--- | :--- |
+| `Spatial Partition Tree (CART/KD)` | 1,022 | `15` (`256`) | `0.19374 ± 0.00000` | Axis-aligned spatial splits fail in 12D |
+| `FlatMoE (6×32, top-2)` | 9,108 | `5,904` (`17,712`) | `0.06678 ± 0.00586` | Uniform routing fails on shock core |
+| `MultiScaleFourierMLP (Global)` | 8,801 | `16,632` (`16,632`) | `0.02579 ± 0.00238` | **Global high-freq overfits 4D noise (`2.7×` worse!)** |
+| `ResNetMLP (Small)` | 2,881 | `5,232` (`5,232`) | `0.00962 ± 0.00041` | Smooth fit; misses sharp shock core |
+| `ResNetMLP (Med)` | 8,801 | `16,632` (`16,632`) | `0.01102 ± 0.00053` | Extra uniform width overfits noise dims |
+| `ResNetMLP (Large)` | 17,921 | `34,432` (`34,432`) | `0.01234 ± 0.00198` | Further global noise overfitting |
+| `NeuralAMR (Ablation: Uniform g=1)` | 14,403 | `26,864` (`26,864`) | `0.00857 ± 0.00128` | `2.8×` more FLOPs than localized AMR |
+| **`NeuralAMR (Self-Refining d≤2)`** | **17,037** | **`9,600`** (`31,744`) | **`0.00855 ± 0.00118`** | **Best overall (`d1: 14.5%, d2: 1.7%`) — `3.3×` FLOP compression** |
 
 ---
 
-## 8. Experiment 04: Task-Free Self-Growing `ProtoTreeNet` & 16-Domain Scaling
+### Benchmark 1C (Null / Falsification Control): 8D Globally Smooth + Homoscedastic Noise
+Globally smooth 8D target corrupted everywhere by uniform Gaussian noise ($\sigma = 0.20$, zero localized pockets), evaluated against clean ground-truth $f_{\text{smooth}}(x)$ so overfitting noise increases Test MSE.
 
-Putting the findings of Experiments 01–03 together, we implemented **`ProtoTreeNet`** (`src/wirenet/prototree.py`), which cleanly **decouples routing from computation**:
-1. **Shared Frozen Backbone + Tiny Rank-6 LoRA Leaf Adapters:** A single residual backbone is trained during initial warmup and frozen permanently; each discovered leaf owns only tiny rank-6 LoRA deltas + a classification head (`~3.3K` params/leaf vs. `~9.2K` for a full MLP).
-2. **Balanced Binary Prototype Routing Tree (`BalancedProtoRouter`):** Indexes all frozen leaves into a height-$\lceil \log_2 L \rceil$ binary tree; inference takes $O(\log L)$ cheap distance checks (`beam=1` or `2`) and executes **only 1 leaf adapter** ($O(1)$ neural FLOPs, zero negative parent transfer).
-3. **Completely Task-Free Online Drift Detection (`observe_batch`):** Never sees task boundaries during training or task IDs at test time—detects persistent loss spikes (`patience=3`), freezes mastered leaves (discarding temporary buffers $\to$ **0% replay**), and recognizes silent revisits to frozen leaves without duplicating them.
+| Model | Params | Active FLOPs | Clean Test MSE (3 Seeds) | Splits Triggered |
+| :--- | ---: | ---: | :--- | :---: |
+| `ResNetMLP (Small)` | 2,785 | `5,040` | `0.00381 ± 0.00067` | — |
+| `ResNetMLP (Large)` | 13,665 | `26,096` | `0.00562 ± 0.00025` | — *(overfits noise)* |
+| `MultiScaleFourierMLP (Global)` | 8,625 | `16,280` | `0.01762 ± 0.00194` | — *(severe noise overfitting)* |
+| **`NeuralAMR (Self-Refining d≤2)`** | **2,785** | **`5,040`** | **`0.00394 ± 0.00012`** | **`0.0 / 2` across all 3 seeds!** |
 
-### Benchmark 4A: Task-Free 8-Domain Real Digits Stream + Silent Mid-Stream Revisit (3 Seeds)
-*(Continuous stream `T0 → T1 → T2 → T3 → [42-batch Revisit T0!] → T4 → T5 → T6 → T7`; ZERO task boundaries, ZERO task IDs)*
+![Benchmark 1B 12D Shock Manifold & 1C Null Control](outputs/exp01_highd_and_null_control.png)
 
-| Model | Boundaries | Params | Route FLOPs | Total FLOPs | Final Avg Acc | Discovered Leaves (Height) | Revisits Caught |
-| :--- | :---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| `ResNetMLP (Online, 0% Replay)` | Task-Free | 55,630 | `0` | `109.3K` | `35.55 ± 1.13%` | `1.0 (H=0)` | `0` |
-| `ResNetMLP + Reservoir Replay (3%)` | Task-Free | 55,630 | `0` | `109.3K` | `86.18 ± 0.80%` | `1.0 (H=0)` | `0` |
-| `ProtoTreeNet (LoRA r=6, beam=1)` | **Task-Free** | **42,128** | **`4.2K`** | `41.1K` | `82.70 ± 0.57%` | **`8.0 (H=3)`** | **`42 / 42`** |
-| **`ProtoTreeNet (LoRA r=6, beam=2)`** | **Task-Free** | **42,128** | **`7.7K`** | **`44.5K`** | **`93.28 ± 0.34%`** | **`8.0 (H=3)`** | **`42 / 42`** |
-| *`Independent Full-MLPs + Flat Scan`* | *OracleBnd* | *73,808* | *`15.4K`* | *`33.0K`* | *`94.30 ± 0.26%`* | *`8.0 (H=0)`* | *—* |
+---
 
-### Benchmark 4B: 16-Domain Scaling (All 16 Dihedral × Contrast Real Digit Domains, 3 Seeds)
+## 4. Honest Takeaways, Limitations & Next Steps
 
-| Model | Boundaries | Params | Route FLOPs | Total FLOPs | Final Avg Acc | Discovered Leaves (Height) |
-| :--- | :---: | ---: | ---: | ---: | ---: | :---: |
-| `ResNetMLP (Online, 0% Replay)` | Task-Free | 76,170 | `0` | `150.0K` | `33.89 ± 1.39%` | `1.0 (H=0)` |
-| `ResNetMLP + Reservoir Replay (3%)` | Task-Free | 76,170 | `0` | `150.0K` | `84.23 ± 1.30%` | `1.0 (H=0)` |
-| `ProtoTreeNet (LoRA r=6, beam=1)` | **Task-Free** | **68,320** | **`5.0K`** | `41.9K` | `70.74 ± 0.86%` | **`16.0 (H=4)`** |
-| **`ProtoTreeNet (LoRA r=6, beam=2)`** | **Task-Free** | **68,320** | **`9.2K`** | **`46.1K`** | **`83.26 ± 0.75%`** | **`16.0 (H=4)`** |
-| *`Independent Full-MLPs + Flat Scan`* | *OracleBnd* | *147,616* | *`30.7K`* | *`48.4K`* | *`88.35 ± 0.16%`* | *`16.0 (H=0)`* |
+### What Genuinely Worked
+1. **True High-D Manifold AMR where $2^D$ octrees and global Fourier networks fail:** In 12D with 4 distractor noise dimensions (1B), classical spatial partitioning collapsed (`0.194`) and global high-frequency wavelets (`MultiScaleFourierMLP`) severely overfit noise (`0.0258`). `NeuralAMRNet` autonomously discovered the curved oblique boundary layer (`14.5%`) and stiff core (`1.7%`), achieving the lowest error (`0.00855`) at `3.3×` FLOP compression (`9.6K` vs. `31.7K`).
+2. **Zero false splits on homoscedastic noise (1C):** Pairing within-batch gradient cancellation with the $\kappa = 3.0$ Gaussian kurtosis boundary prevented **100% of false subdivisions** across all seeds when no localized multi-scale structure existed.
+3. **Subspace-inherited wavelets matter in high-D:** Having `RefinementCore` build $\sin(\omega_d \cdot)$ primarily from the coarse trunk's denoised features $h_{d-1}$ (trained on 100% of data) reduced 12D Test MSE from `0.01097` to `0.00855` by preventing sparse deep pockets ($N_d = p_d N$) from overfitting raw noise coordinates.
 
-![Experiment 04 Task-Free ProtoTreeNet and 16-Domain Scaling](outputs/exp04_task_free_prototree.png)
-
-### Key Takeaways from Experiment 04
-- **100% exact task-free structure discovery across all seeds:** Without ever seeing task boundaries, `ProtoTreeNet` discovered **exact `8.0/8` leaves** in 4A (catching **`42/42`** silent Domain-0 revisit batches with zero duplicate spawning) and **exact `16.0/16` leaves** in 4B.
-- **Strong accuracy-memory-compute Pareto frontier:** On 8 domains, `ProtoTreeNet (beam=2)` reaches **`93.28%`** (**`+7.1%`** over `ResNetMLP + 3% Reservoir Replay` with **0% replay**, **`43%` fewer parameters** than `Independent Full-MLPs`, and **`2.0×` faster routing**). At 16 domains, it is **`2.16×` smaller** than `Independent Full-MLPs` (`68.3K` vs `147.6K`), uses **`3.3×` fewer routing FLOPs** (`9.2K` vs `30.7K`), and runs **`3.3×` fewer total FLOPs** than `ResNetMLP` (`46.1K` vs `150.0K`).
-- **Remaining honest stress tests for real-world scale:** Moving beyond `8×8` grayscale digits to **embedding-space prototype trees** on natural RGB photos (e.g., Split-CIFAR-10 / CORe50 on a frozen pretrained/self-supervised encoder) and **heavily overlapping Class-Incremental streams** where top-2 confidence-calibrated leaf fusion may be needed.
-
-
-
+### Honest Limitations & Open Research Questions
+1. **Theoretical Active FLOPs vs. GPU Wall-Clock Latency:** On CPU single-thread execution, dynamic sub-batch indexing (`x[open_mask]`) already reduces wall-clock step time when zoom rates are `< 20%`. However, on GPUs at small hidden widths (`width = 24–32`), index gather/scatter kernel launches outweigh dense matmul savings until block widths or sequence/point-cloud batch sizes are much larger (`B >= 4096` or `width >= 256`, e.g., grouped GEMM / Triton block-sparse kernels).
+2. **Total Parameter Footprint:** While *Active FLOPs* compress by `3.3×–3.7×`, *stored parameters* grow linearly with spawned levels (`11K–17K` params vs. `5.7K–8.8K` for `ResNetMLP Med`). On memory-constrained tasks where total parameter count (rather than active FLOPs or noise isolation) is the primary bottleneck, low-rank or shared-basis refinement cores may be needed.
+3. **High-Impact Real-World Domains to Test Next:**
+   - **Stiff Robotics Contact & Hybrid Dynamical Systems** (e.g., MuJoCo / Brax state-transition models with smooth free-flight and stiff `12D–24D` frictional contact manifolds).
+   - **High-Dimensional PDE Surrogates & Neural Operators / PINNs** with moving shock fronts (Burgers', compressible Euler, Hamilton-Jacobi-Bellman value functions with sharp kinks).
+   - **Adaptive Token / Patch Refinement** in dense coordinate fields, point clouds, or long-context sequences where `B` is naturally tens of thousands of tokens/points per forward pass (making `x[open_mask]` immediately wall-clock faster on GPU).
