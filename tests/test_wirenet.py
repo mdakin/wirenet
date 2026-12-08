@@ -177,3 +177,35 @@ def test_continual_novelty_expansion_zero_forgetting():
     assert stats1.zoom_rates["root.n2"] >= 0.90
     assert (y0_before - y0_after).abs().median().item() < 1e-6
 
+
+def test_fractal_binary_tree_depth_and_flops():
+    """Verify binary FractalTreeWireNet stays O(log2 T) depth and beats linear chain on active FLOPs."""
+    from wirenet import FractalTreeWireNet
+
+    torch.manual_seed(9)
+    chain = FractalTreeWireNet(in_dim=8, out_dim=4, state_dim=12, node_hidden=12, max_children=1)
+    tree = FractalTreeWireNet(in_dim=8, out_dim=4, state_dim=12, node_hidden=12, max_children=2)
+
+    # 7 distinct task clusters
+    centers = [torch.randn(8) * 4.0 for _ in range(7)]
+    xs = [torch.randn(64, 8) + c for c in centers]
+
+    chain.finish_current_task(xs[0], num_prototypes=4)
+    tree.finish_current_task(xs[0], num_prototypes=4)
+    for t in range(1, 7):
+        chain.spawn_child_for_new_task(xs[t], task_id=t)
+        chain.finish_current_task(xs[t], num_prototypes=4)
+        tree.spawn_child_for_new_task(xs[t], task_id=t)
+        tree.finish_current_task(xs[t], num_prototypes=4)
+
+    chain.eval()
+    tree.eval()
+    with torch.no_grad():
+        _, c_stats = chain(xs[6], return_stats=True)
+        _, t_stats = tree(xs[6], return_stats=True)
+
+    assert c_stats.max_depth == 6
+    assert t_stats.max_depth == 2  # 1 + 2 + 4 = 7 nodes -> depth 2!
+    assert t_stats.active_flops < c_stats.active_flops
+
+

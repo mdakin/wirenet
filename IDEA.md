@@ -121,10 +121,52 @@ To test where recursive fractal subdivision genuinely beats monolithic ResNets, 
 
 ![Experiment 02B Continual Learning Results](outputs/exp02_continual_fractal.png)
 
-### Key Takeaways & Next Stress Tests
-- **First genuine, large, multi-seed win for WireNet:** On real 64D handwritten digits with **0% replay and no task ID**, `Fractal WireNet` reaches **`89.15%` avg accuracy (`3.9%` forgetting)**—beating `ResNetMLP + EWC` by **`+53.1%`** and even beating `ResNetMLP + EWC + 3% Replay` (`83.46%`) while using **`29%` fewer parameters** and **`3.7×` fewer FLOPs** on early tasks (`23.5K` vs `87.9K`).
-- **Honest stress tests needed next:**
-  1. **Ablation vs. Non-Fractal Prototype-Gated Ensemble:** Isolate how much gain comes from *fractal residual reuse* ($a_{d-1} + x$) vs. simply routing between 4 independent MLPs via `NoveltyEnvelope`—especially in low-data forward-transfer regimes.
-  2. **Tree Branching (Breadth + Depth) for 10+ Tasks:** Replace linear depth chaining ($d = 0 \to 1 \to 2 \to 3$) with true tree branching so compute grows as $O(\log T)$ instead of $O(T)$.
-  3. **Class-Incremental Benchmarks (Split-MNIST / Split-Fashion-MNIST / Split-CIFAR-10):** Test under disjoint class labels with no task ID.
+### Key Takeaways from Experiment 02B
+- On real 64D handwritten digits with **0% replay and no task ID**, `Fractal WireNet` reached **`89.15%` avg accuracy (`3.9%` forgetting)**—beating `ResNetMLP + EWC` by **`+53.1%`** and beating `ResNetMLP + EWC + 3% Replay` (`83.46%`).
+- However, this immediately raised a critical ablation question: *How much of that win comes from fractal residual reuse vs. simply routing between independent frozen MLPs using `NoveltyEnvelope`?*
+
+---
+
+## 6. Experiment 03: Killer Ablation (Fractal Reuse vs. Independent Prototype Ensemble & 8-Task Tree Scaling)
+
+To answer that honestly, `experiments/03_transfer_and_tree.py` (3 seeds, real 64D handwritten digits, NO task ID) tested:
+- **Benchmark 3A (Few-Shot Forward Transfer):** `T0` Upright (`1,347` samples) $\to$ `T1` Noisy (`60` samples) $\to$ `T2` Shifted (`60` samples) $\to$ `T3` Inverted (`60` samples).
+- **Benchmark 3B (8-Task Scaling):** 8 sequential digit domains (`Upright, Rot-90, Rot-180, Rot-270, Invert, Inv-R90, H-Flip, NoisyShift`), comparing Linear Chain ($O(T)$) vs. Balanced Binary Fractal Tree ($O(\log T)$) vs. `IndependentPrototypeEnsemble` (plain independent 2-layer MLPs routed by `argmin` over `NoveltyEnvelope` prototypes—**zero** fractal recursion, **zero** parent reuse).
+
+### Benchmark 3A: Few-Shot Forward-Transfer Ablation (3 Seeds)
+
+| Model | Params | Avg FLOPs | All-4 Avg Acc | Few-Shot `T1–T3` | Forgetting | Per-Task `[Up / Noisy / Shift / Inv]` |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `ResNetMLP + EWC (0% Replay)` | 35,206 | `68.9K` | `23.28 ± 0.05%` | `30.99%` | `82.89%` | `[ 0.1 /  0.3 /  8.0 / 84.7]` |
+| `ResNetMLP + EWC + Replay (3%)` | 35,206 | `68.9K` | `76.17 ± 1.83%` | `75.19%` | `13.04%` | `[79.1 / 65.6 / 74.4 / 85.6]` |
+| **`Independent Proto-Gated Ensemble`** | **36,904** | **`26.9K`** | **`83.61 ± 0.24%`** | **`79.98%`** | **`0.74%`** | **`[94.5 / 73.6 / 78.8 / 87.5]`** |
+| `Fractal Tree (ResLogit Only)` | 21,856 | `32.0K` | `75.56 ± 0.52%` | `69.43%` | `3.63%` | `[93.9 / 66.3 / 69.6 / 72.4]` |
+| `Fractal Tree (Full: Res+ParentFeat)` | 23,884 | `33.6K` | `73.07 ± 1.32%` | `66.32%` | `4.94%` | `[93.3 / 62.7 / 64.5 / 71.8]` |
+
+### Benchmark 3B: 8-Task Continual Scaling (3 Seeds, NO Task ID)
+
+| Model | Params | Avg FLOPs | 8-Task Avg Acc | Forgetting | Depth (`Max/Avg`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `ResNetMLP (Seq Fine-Tune)` | 63,462 | `124.8K` | `30.21 ± 1.69%` | `74.97%` | `0 / 0.0` |
+| `ResNetMLP + EWC (0% Replay)` | 63,462 | `124.8K` | `30.42 ± 1.59%` | `74.75%` | `0 / 0.0` |
+| `ResNetMLP + EWC + Replay (3%)` | 63,462 | `124.8K` | `81.56 ± 0.58%` | `16.21%` | `0 / 0.0` |
+| **`Independent Proto-Gated Ensemble`** | **73,808** | **`39.2K`** | **`93.21 ± 0.03%`** | **`1.45%`** | **`0 / 0.0`** |
+| `Fractal WireNet — Linear Chain` | 42,864 | `57.6K` | `77.45 ± 0.34%` | `2.99%` | `7 / 3.4` |
+| `Fractal WireNet — Binary Tree` | 42,864 | `50.8K` | `83.04 ± 0.30%` | `1.90%` | `3 / 1.5` |
+| *`ResNetMLP (Joint 8-Task Oracle)`* | *63,462* | *`124.8K`* | *`95.70 ± 0.11%`* | *`0.00%`* | *`0 / 0.0`* |
+
+![Experiment 03 Ablation and 8-Task Tree Scaling](outputs/exp03_transfer_and_tree.png)
+
+---
+
+## 7. Honest Scientific Verdict (After Experiments 01–03)
+
+1. **Binary tree branching beat linear chaining (`83.0%` vs `77.5%`, fewer FLOPs)**—confirming $O(\log T)$ tree depth scales much better than $O(T)$ linear chaining.
+2. **However, `IndependentPrototypeEnsemble` decisively beat `FractalTreeWireNet` on BOTH 3A (`83.6%` vs `73.1%`) and 3B (`93.2%` vs `83.0%`) at fewer active FLOPs and lower forgetting.**
+3. **What actually caused the win in Exp 02B:** Freezing per-task modules + K-prototype familiarity routing (`NoveltyEnvelope`) drove almost all of the gain over EWC/Replay. Nesting neural sub-DAGs residually inside frozen parents from *different* domains actually hurt via **negative transfer** (children had to undo confident wrong parent logits) and cascading partial `m_novel` routing errors.
+4. **Where hierarchical/fractal ideas could still genuinely win (if revisited later):**
+   - **Coarse-to-fine label taxonomies** (e.g., parent predicts coarse superclass, children refine fine subclasses—strictly positive transfer rather than conflicting pixel shifts).
+   - **Hierarchical prototype routing ($O(\log T)$ tree lookup) over flat independent experts** when scaling to hundreds/thousands of domains where linear prototype search becomes slow.
+   - **Shared frozen backbone + tiny low-rank / adapter deltas** when total parameter budget cannot grow linearly with independent full MLPs.
+
 
