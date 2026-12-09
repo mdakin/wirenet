@@ -124,17 +124,61 @@ Globally smooth 8D target corrupted everywhere by uniform Gaussian noise ($\sigm
 
 ---
 
-## 4. Honest Takeaways, Limitations & Next Steps
+## 4. Experiment 02: Non-Synthetic Physical Stiffness (`experiments/02_physical_stiffness.py`)
+
+Synthetic multi-scale targets built from `sin`/`cos` pockets can accidentally favor periodic wavelets. To test `NeuralAMRNet` on **real, non-periodic physical discontinuities and unilateral kinks**, we built two differential-equation benchmarks across 3 seeds (`[0, 1, 2]`):
+
+1. **Benchmark 2A — 5D Parametric Viscous Burgers' Shockwave PDE Surrogate $u(x, t;\, \log\nu, \alpha_1, \alpha_2)$:**
+   Integrates $u_t + \partial_x(\frac{1}{2}u^2) = \nu u_{xx}$ via 2nd-order TVD MUSCL-Godunov finite volumes + exact FFT viscous diffusion across $\nu \in [0.0018, 0.045]$ (`25×` Reynolds span) and wave amplitude/phase parameters. Budget: **`12,000` spacetime evaluations** across `240` training PDE trajectories; evaluated on **`60` completely unseen test PDE trajectories** (`4.6%` sharp shock-front volume $|u_x| > 5$) plus **real wall-clock latency** on a `32,768`-point $(x, t)$ grid.
+2. **Benchmark 2B — 12D Planar Rigid-Body Frictional Contact World Model $(s_t, a_t, \text{terrain}) \to \Delta s$:**
+   Simulates a 3-DoF rigid rod (`[x, y, θ, vx, vy, ω]`) under 3D thruster forces (`[ux, uy, u_τ]`) over sloped frictional terrain (`[slope, offset, μ]`, `12D -> 6D`), integrated with `40` stiff Hunt-Crossley / Coulomb stick-slip substeps (`14.5%` ground impacts, `85.5%` ballistic free-flight). Budget: **`7,000` physics simulator calls**; evaluated on `2,000` unseen transitions **and** `64` held-out **20-step closed-loop bounce rollouts**.
+
+### The Finite-Sample AMR Paradox & Importance-Weighted Active Gate Collocation
+
+Testing on 12D Rigid-Body Contact uncovered a fundamental statistical distinction between classical PDE AMR and fixed-dataset ML:
+- **On a fixed static dataset (`N = 7,000` uniform 12D transitions):** Zooming into a `14.5%` contact pocket leaves only $N_1 = 1,015$ contact samples in $\mathbb{R}^{12}$ ($1,015^{1/12} \approx 1.78$ samples/axis). `CoarseTrunk` partially memorizes those `1,015` points (`Train Contact MSE = 0.067` vs. `Test = 0.114`), leaving biased in-sample residuals for child cores (*analogous to target leakage in unregularized gradient boosting*).
+- **The Active AMR Solution (Same Total Physics Budget, Zero Labels):** Because `LocalizedZoomGate` discovers **`97.6%` of true physical contact transitions** (`1.6%` false-positive rate on free-flight) with **zero contact labels**, `NeuralAMR (Active Gate)` spends the first `~57%` of the physics budget uniformly (`4,000` calls in 2B; `7,000` in 2A) to train `CoarseTrunk` + `gate_1`, then uses `gate_1(x) > 0` to direct the remaining `~43%` of the budget (`3,000` calls in 2B; `5,000` in 2A) directly onto high-error manifolds—applying unbiased Farquhar importance weights ($w_{\text{IS}} = p_{\text{base}}$) to `CoarseTrunk` & `gate_1` while `RefinementCore` trains at full weight on fresh out-of-sample pocket queries (`sample_weights` in [`compute_training_loss`](src/wirenet/amr.py)).
+
+### Benchmark 2A Results: 5D Parametric Viscous Burgers' Shockwave PDE (3 Seeds, Unseen PDEs)
+
+| Model | Budget | Params | Active FLOPs | 32K-Grid Latency | Unseen-PDE All MSE | **Shock-Front MSE** | Smooth MSE | Mesh Zoom |
+| :--- | :---: | ---: | ---: | ---: | :--- | ---: | ---: | :--- |
+| `ResNetMLP (Small)` | 12K Unif | 3,147 | `5,720` | `22.7 ms` | `0.00137 ± 0.00015` | `0.02170` | `0.00039` | — |
+| `ResNetMLP (Med)` | 12K Unif | 9,247 | `17,480` | `41.2 ms` | `0.00119 ± 0.00013` | `0.02064` | `0.00024` | — |
+| `ResNetMLP (Large)` | 12K Unif | 18,547 | `35,640` | `62.0 ms` | `0.00084 ± 0.00006` | `0.01313` | `0.00024` | — |
+| `MultiScaleFourierMLP (Global)` | 12K Unif | 9,247 | `17,480` | `45.8 ms` | **`0.00081 ± 0.00012`** | `0.01467` | **`0.00014`** | — |
+| `FlatMoE (6×32, top-2)` | 12K Unif | 7,722 | `4,924` | `52.3 ms` | `0.00447 ± 0.00051` | `0.05530` | `0.00200` | — |
+| `NeuralAMR (Ablation: Uniform g=1)` | 12K Unif | 7,881 | `14,456` | `77.1 ms` | `0.00121 ± 0.00020` | `0.01999` | `0.00029` | `100% / 100%` |
+| `NeuralAMR (Static 12K Dataset)` | 12K Unif | 10,147 | `8,789` | `41.7 ms` | `0.00130 ± 0.00007` | `0.02058` | `0.00036` | `d1:14.3%, d2:1.6%` |
+| **`NeuralAMR (Active Gate, Same 12K)`** | **7K+5K Gate** | **15,403** | **`9,315`** | **`41.3 ms`** | **`0.00082 ± 0.00027`** | **`0.00921`** | `0.00041` | **`d1:12.3%, d2:1.3%`** |
+
+![Benchmark 2A Parametric Burgers Shockwave PDE](outputs/exp02a_burgers_shock_pde.png)
+
+### Benchmark 2B Results: 12D Rigid-Body Frictional Contact Dynamics + 20-Step Rollouts (3 Seeds)
+
+| Model | Budget | Params | Active FLOPs | 1-Step All MSE | **Stiff Contact MSE** | Free-Flight MSE | **20-Step Rollout L2** | Mesh Zoom |
+| :--- | :---: | ---: | ---: | :--- | ---: | ---: | :--- | :--- |
+| `ResNetMLP (Small)` | 7K Unif | 3,954 | `7,280` | `0.01882 ± 0.00109` | `0.1166` | `0.00224` | **`0.8810 ± 0.1246`** | — |
+| `ResNetMLP (Med)` | 7K Unif | 10,614 | `20,160` | `0.01344 ± 0.00134` | `0.0862` | `0.00110` | `1.0173 ± 0.0554` | — |
+| `ResNetMLP (Large)` | 7K Unif | 20,474 | `39,440` | **`0.01171 ± 0.00100`** | `0.0755` | **`0.00090`** | `1.2245 ± 0.2395` *(drifts)* | — |
+| `MultiScaleFourierMLP (Global)` | 7K Unif | 10,614 | `20,160` | `0.01815 ± 0.00217` | `0.1167` | `0.00144` | `1.0904 ± 0.0923` | — |
+| `FlatMoE (6×34, top-2)` | 7K Unif | 11,130 | `7,216` | `0.02824 ± 0.00365` | `0.1677` | `0.00458` | `1.2644 ± 0.2232` | — |
+| `NeuralAMR (Ablation: Uniform g=1)` | 7K Unif | 9,374 | `17,368` | `0.01679 ± 0.00228` | `0.1032` | `0.00212` | `0.9683 ± 0.0820` | `100% / 100%` |
+| `NeuralAMR (Static 7K Dataset)` | 7K Unif | 8,007 | `10,518` | `0.01768 ± 0.00263` | `0.1071` | `0.00252` | `1.0441 ± 0.1025` | `d1:15.7%` |
+| **`NeuralAMR (Active Gate, Same 7K)`** | **4K+3K Gate** | **11,197** | **`11,242`** | **`0.01174 ± 0.00052`** | **`0.0607`** | `0.00343` | **`0.9378 ± 0.0383`** *(min var)* | **`d1:13.7%`** |
+
+![Benchmark 2B 12D Rigid-Body Frictional Contact & Closed-Loop Rollouts](outputs/exp02b_rigid_contact_dynamics.png)
+
+---
+
+## 5. Honest Takeaways, Limitations & Where Neural AMR Wins
 
 ### What Genuinely Worked
-1. **True High-D Manifold AMR where $2^D$ octrees and global Fourier networks fail:** In 12D with 4 distractor noise dimensions (1B), classical spatial partitioning collapsed (`0.194`) and global high-frequency wavelets (`MultiScaleFourierMLP`) severely overfit noise (`0.0258`). `NeuralAMRNet` autonomously discovered the curved oblique boundary layer (`14.5%`) and stiff core (`1.7%`), achieving the lowest error (`0.00855`) at `3.3×` FLOP compression (`9.6K` vs. `31.7K`).
-2. **Zero false splits on homoscedastic noise (1C):** Pairing within-batch gradient cancellation with the $\kappa = 3.0$ Gaussian kurtosis boundary prevented **100% of false subdivisions** across all seeds when no localized multi-scale structure existed.
-3. **Subspace-inherited wavelets matter in high-D:** Having `RefinementCore` build $\sin(\omega_d \cdot)$ primarily from the coarse trunk's denoised features $h_{d-1}$ (trained on 100% of data) reduced 12D Test MSE from `0.01097` to `0.00855` by preventing sparse deep pockets ($N_d = p_d N$) from overfitting raw noise coordinates.
+1. **Unsupervised Physical Event & Shock Discovery:** With zero contact or shock labels, `LocalizedZoomGate` zoomed on **`97.6%` of true 12D physical contact transitions** (`1.6%` false-zoom on free-flight), enriched active contact simulator queries from `14.5%` $\to$ **`88.0%`** (`6.1×`), and tracked moving spacetime Burgers' shocks on unseen PDE trajectories (`4.6%` $\to$ `14.3%` shock-front enrichment).
+2. **Coupling Architecture Growth + Active Simulator Collocation:** Under an **identical physics budget**, `NeuralAMR (Active Gate)` achieved the **lowest Shock-Front MSE (`0.00921`)** on unseen Burgers' PDEs (**`30%` lower shock error than `ResNetMLP Large` at `3.8×` fewer FLOPs and `1.5×` faster real wall-clock latency: `41.3 ms` vs. `62.0 ms`**) and the **lowest 12D Stiff Contact MSE (`0.0607`)** (**`20%` lower than `ResNetMLP Large`'s `0.0755` at `3.5×` fewer FLOPs** while cutting 20-step rollout drift from `1.2245` down to `0.9378 ± 0.0383`).
+3. **Noise Immunity & Zero False Splits:** On noisy 12D targets (1B) and smooth + IID noise controls (1C), `NeuralAMRNet` beat global Fourier networks by `3×–4.5×` and triggered **`0.0` false splits** across all seeds.
 
-### Honest Limitations & Open Research Questions
-1. **Theoretical Active FLOPs vs. GPU Wall-Clock Latency:** On CPU single-thread execution, dynamic sub-batch indexing (`x[open_mask]`) already reduces wall-clock step time when zoom rates are `< 20%`. However, on GPUs at small hidden widths (`width = 24–32`), index gather/scatter kernel launches outweigh dense matmul savings until block widths or sequence/point-cloud batch sizes are much larger (`B >= 4096` or `width >= 256`, e.g., grouped GEMM / Triton block-sparse kernels).
-2. **Total Parameter Footprint:** While *Active FLOPs* compress by `3.3×–3.7×`, *stored parameters* grow linearly with spawned levels (`11K–17K` params vs. `5.7K–8.8K` for `ResNetMLP Med`). On memory-constrained tasks where total parameter count (rather than active FLOPs or noise isolation) is the primary bottleneck, low-rank or shared-basis refinement cores may be needed.
-3. **High-Impact Real-World Domains to Test Next:**
-   - **Stiff Robotics Contact & Hybrid Dynamical Systems** (e.g., MuJoCo / Brax state-transition models with smooth free-flight and stiff `12D–24D` frictional contact manifolds).
-   - **High-Dimensional PDE Surrogates & Neural Operators / PINNs** with moving shock fronts (Burgers', compressible Euler, Hamilton-Jacobi-Bellman value functions with sharp kinks).
-   - **Adaptive Token / Patch Refinement** in dense coordinate fields, point clouds, or long-context sequences where `B` is naturally tens of thousands of tokens/points per forward pass (making `x[open_mask]` immediately wall-clock faster on GPU).
+### Honest Limitations (Where Uniform Networks Still Tie or Win)
+1. **Fixed Offline High-D Datasets Without Simulator Access:** When data is fixed offline and sparse in high dimensions (`Static 7K` in 2B, only `1,015` contact points in $\mathbb{R}^{12}$), a single wide shared `ResNetMLP (Large)` regularizes better across all `7,000` points on 1-step MSE (`0.0117` vs. `0.0177` static AMR), even though its closed-loop rollouts drift more (`1.225` vs. `1.044`). Neural AMR shines brightest when either (a) sample density covers the pocket (2D/5D fields, point clouds, images), (b) distractor noise penalizes global high-frequency networks (1B), or (c) the learned gate actively guides simulator/PDE collocation (2A, 2B).
+2. **Dense GEMM Cache Efficiency at Small Widths:** On noiseless 5D PDEs, `MultiScaleFourierMLP` (`45.8 ms`) nearly matches `NeuralAMR`'s `41.3 ms` wall-clock latency despite `1.88×` more FLOPs because one dense `[32768 × 46]` matmul has zero mask-gather overhead. At larger hidden widths (`width >= 128–256`) or custom block-sparse kernels, the `3.5×` FLOP compression translates even more strongly to wall-clock latency.
+

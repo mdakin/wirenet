@@ -92,8 +92,12 @@ class CoarseTrunk(nn.Module):
 class RefinementCore(nn.Module):
     """
     Multi-scale residual refinement module `Delta_f_d(x, h_{d-1})` at AMR level `d >= 1`.
-    Combines frequency-scaled periodic wavelets (`sin(omega_d * W_f x)`) to break spectral bias
-    on localized sharp oscillations with smooth parent-conditioned features (`SiLU(W_x x + W_h h_{d-1})`).
+    Combines three complementary non-saturating & oscillatory multi-scale bases:
+      - Periodic wavelets `sin(omega_d * z)` for localized high-frequency waves/shocks,
+      - Steepened unbounded hinges `SiLU(omega_d * z) / sqrt(omega_d)` for stiff unilateral contact kinks & shock cliffs,
+      - Full half-width smooth context `SiLU(z)` for parent coupling and large-amplitude impulses.
+    Initializes `proj_x` on `omega_d`-scaled channels proportional to `1 / (omega_d * sqrt(in_dim))`
+    so initial pre-activations stay well-conditioned (`O(0.6)`) across all depths without phase-wrapping noise.
     Zero-initializes `head` so subdivision is 100% function-preserving at birth.
     """
 
@@ -113,23 +117,22 @@ class RefinementCore(nn.Module):
         self.width = width
         self.num_blocks = num_blocks
         self.freq_scale = freq_scale
+        self.inv_sqrt_freq = 1.0 / (freq_scale ** 0.5)
 
-        self.freq_dim = width // 2
-        self.ctx_dim = width - self.freq_dim
+        self.wave_dim = width // 4
+        self.kink_dim = width // 4
+        self.ctx_dim = width - self.wave_dim - self.kink_dim
+        self.steep_dim = self.wave_dim + self.kink_dim
 
-        # Inherit denoised parent subspace h_prev for high-frequency wavelets (crucial when
-        # deep AMR cells contain p_d * N samples in high-D noisy spaces), plus a small raw-x skip
-        self.proj_freq_h = nn.Linear(prev_width, self.freq_dim)
-        self.proj_freq_x = nn.Linear(in_dim, self.freq_dim, bias=False)
-        self.proj_x = nn.Linear(in_dim, self.ctx_dim)
-        self.proj_h = nn.Linear(prev_width, self.ctx_dim, bias=False)
+        self.proj_h = nn.Linear(prev_width, width)
+        self.proj_x = nn.Linear(in_dim, width, bias=False)
 
-        nn.init.xavier_uniform_(self.proj_freq_h.weight, gain=0.6)
-        nn.init.zeros_(self.proj_freq_h.bias)
-        nn.init.normal_(self.proj_freq_x.weight, mean=0.0, std=0.10 / (in_dim ** 0.5))
-        nn.init.kaiming_uniform_(self.proj_x.weight, a=0.1)
-        nn.init.zeros_(self.proj_x.bias)
         nn.init.xavier_uniform_(self.proj_h.weight, gain=0.5)
+        nn.init.zeros_(self.proj_h.bias)
+        with torch.no_grad():
+            steep_std = 0.65 / (freq_scale * (in_dim ** 0.5))
+            self.proj_x.weight[: self.steep_dim].normal_(0.0, steep_std)
+            nn.init.kaiming_uniform_(self.proj_x.weight[self.steep_dim :], a=0.1)
 
         self.blocks = nn.ModuleList([_PreNormResBlock(width) for _ in range(num_blocks)])
         self.norm_out = nn.LayerNorm(width)
@@ -138,9 +141,16 @@ class RefinementCore(nn.Module):
         nn.init.zeros_(self.head.bias)
 
     def forward(self, x: torch.Tensor, h_prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        h_f = torch.sin(self.freq_scale * (self.proj_freq_h(h_prev) + self.proj_freq_x(x)))
-        h_c = F.silu(self.proj_x(x) + self.proj_h(h_prev))
-        h = torch.cat([h_f, h_c], dim=-1)
+        z = self.proj_h(h_prev) + self.proj_x(x)
+        z_wave, z_kink, z_ctx = torch.split(z, [self.wave_dim, self.kink_dim, self.ctx_dim], dim=-1)
+        h = torch.cat(
+            [
+                torch.sin(self.freq_scale * z_wave),
+                F.silu(self.freq_scale * z_kink) * self.inv_sqrt_freq,
+                F.silu(z_ctx),
+            ],
+            dim=-1,
+        )
         for blk in self.blocks:
             h = blk(h)
         h_norm = self.norm_out(h)
@@ -148,10 +158,8 @@ class RefinementCore(nn.Module):
 
     def flops_per_sample(self) -> float:
         flops = (
-            2 * self.prev_width * self.freq_dim
-            + 2 * self.in_dim * self.freq_dim
-            + 2 * self.in_dim * self.ctx_dim
-            + 2 * self.prev_width * self.ctx_dim
+            2 * self.prev_width * self.width
+            + 2 * self.in_dim * self.width
             + self.num_blocks * (4 * self.width * self.width)
             + 2 * self.width * self.out_dim
         )
@@ -230,13 +238,14 @@ class NeuralAMRNet(nn.Module):
         out_dim: int,
         coarse_width: int = 24,
         coarse_blocks: int = 2,
-        refine_width: int = 28,
-        refine_blocks: int = 2,
+        refine_width: int = 24,
+        refine_blocks: int = 1,
         gate_hidden: int = 20,
-        freq_base: float = 2.5,
+        freq_base: float = 2.2,
         max_levels: int = 2,
         tau_refine: float = 1.65,
         alpha_cost: float = 0.25,
+        child_weight_decay: float = 3e-3,
         ramp_epochs: int = 10,
         detach_coarse: bool = True,
         always_open_gates: bool = False,
@@ -253,6 +262,7 @@ class NeuralAMRNet(nn.Module):
         self.max_levels = max_levels
         self.tau_refine = tau_refine
         self.alpha_cost = alpha_cost
+        self.child_weight_decay = child_weight_decay
         self.ramp_epochs = ramp_epochs
         self.detach_coarse = detach_coarse
         self.always_open_gates = always_open_gates
@@ -314,14 +324,26 @@ class NeuralAMRNet(nn.Module):
         if optimizer is not None:
             base_group = optimizer.param_groups[0]
             group_lr = lr if lr is not None else base_group.get("initial_lr", base_group["lr"])
+            base_wd = base_group.get("weight_decay", 1e-4)
+            # Scale child core weight decay inversely with pocket sample density (p_d * N < N)
+            core_wd = max(base_wd, self.child_weight_decay * (1.5 ** (new_depth - 1)))
             optimizer.add_param_group(
                 {
-                    "params": list(lvl.parameters()),
+                    "params": list(lvl.core.parameters()),
                     "lr": group_lr,
                     "initial_lr": group_lr,
-                    "weight_decay": base_group.get("weight_decay", 0.0),
+                    "weight_decay": core_wd,
                 }
             )
+            if lvl.gate is not None:
+                optimizer.add_param_group(
+                    {
+                        "params": list(lvl.gate.parameters()),
+                        "lr": group_lr,
+                        "initial_lr": group_lr,
+                        "weight_decay": base_wd,
+                    }
+                )
         return lvl
 
     @torch.no_grad()
@@ -356,23 +378,41 @@ class NeuralAMRNet(nn.Module):
                 return True
         return False
 
-    def compute_training_loss(self, x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def compute_training_loss(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        sample_weights: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Computes multi-resolution AMR training objective.
+        If `sample_weights` `(B,)` are provided (e.g., importance-sampling weights `w_IS = p_base / q`
+        during Active AMR simulator collocation), coarse levels and error-indicator gates use
+        `sample_weights` to preserve an unbiased estimate of the true marginal `p(x)`, while
+        refinement cores use full pocket weights to maximize local resolution.
+        """
         B = x.size(0)
         y_0, h_0 = self.coarse(x)
         err0_sq = ((y_0 - y) ** 2).mean(dim=-1)
         frontier_err_sq = err0_sq
 
+        if sample_weights is not None:
+            sw = sample_weights.reshape(-1).to(dtype=x.dtype, device=x.device)
+            loss_0 = (sw * err0_sq).sum() / (sw.sum() + 1e-8)
+        else:
+            sw = None
+            loss_0 = err0_sq.mean()
+
         if len(self.levels) == 0:
             self._last_frontier_sq_err = frontier_err_sq.detach()
-            return err0_sq.mean(), y_0
+            return loss_0, y_0
 
         if not self.detach_coarse:
-            # Co-adapted ablation: naive end-to-end joint training without coarse detachment or error-indicator supervision
             y_curr = y_0
             h_curr = h_0
             cum_g = torch.ones(B, 1, device=x.device, dtype=x.dtype)
             gate_penalties = torch.zeros((), device=x.device, dtype=x.dtype)
-            base_scale = err0_sq.mean().detach()
+            base_scale = loss_0.detach()
             for lvl in self.levels:
                 assert isinstance(lvl, RefinementLevel)
                 g_d, z_d, _ = lvl.eval_gate(x, h_curr)
@@ -386,8 +426,7 @@ class NeuralAMRNet(nn.Module):
             self._last_frontier_sq_err = final_err_sq.detach()
             return final_err_sq.mean() + gate_penalties, y_curr
 
-        # Default Decoupled Multi-Resolution AMR Supervision + Neural A-Posteriori Error Gate:
-        total_loss = err0_sq.mean()
+        total_loss = loss_0
         y_curr = y_0
         h_curr = h_0
         active_idx = torch.arange(B, device=x.device)
@@ -403,9 +442,14 @@ class NeuralAMRNet(nn.Module):
             y_parent_sub = y_curr[active_idx].detach()
             h_parent_sub = h_curr.detach()
             g_parent_sub = cum_g_act.detach()
+            sw_sub = sw[active_idx] if sw is not None else None
 
             parent_err_sq = ((y_parent_sub - y_target_sub) ** 2).mean(dim=-1)
-            batch_parent_mse = float(parent_err_sq.mean().detach().item())
+            if sw_sub is not None:
+                batch_parent_mse = float(((sw_sub * parent_err_sq).sum() / (sw_sub.sum() + 1e-8)).detach().item())
+            else:
+                batch_parent_mse = float(parent_err_sq.mean().detach().item())
+
             if self.training:
                 if lvl.ema_parent_mse is None:
                     lvl.ema_parent_mse = batch_parent_mse
@@ -414,42 +458,71 @@ class NeuralAMRNet(nn.Module):
             ref_mse = lvl.ema_parent_mse if lvl.ema_parent_mse is not None else batch_parent_mse
 
             g_d, z_d, _ = lvl.eval_gate(x_sub, h_parent_sub)
-            dy_d, h_next_sub = lvl.core(x_sub, h_parent_sub)
-
-            # Decouple gate supervision (a-posteriori error estimator) from refinement core training
-            eff_g = (g_parent_sub * g_d).detach()
-            y_level_sub = y_parent_sub + eff_g * dy_d
-            level_err_sq = ((y_level_sub - y_target_sub) ** 2).mean(dim=-1)
-
-            frac = active_idx.numel() / float(B)
-            level_loss = frac * level_err_sq.mean()
 
             if not lvl.always_open and lvl.gate is not None:
                 err_target = (parent_err_sq > (self.tau_refine * ref_mse)).to(z_d.dtype)
                 pos_w = torch.tensor(2.0, device=z_d.device, dtype=z_d.dtype)
-                gate_bce = F.binary_cross_entropy_with_logits(
-                    z_d.squeeze(-1), err_target, pos_weight=pos_w
-                )
-                total_loss = total_loss + level_loss + 0.15 * frac * gate_bce
+                if sw_sub is not None:
+                    bce_vec = F.binary_cross_entropy_with_logits(
+                        z_d.squeeze(-1), err_target, pos_weight=pos_w, reduction="none"
+                    )
+                    gate_bce = (sw_sub * bce_vec).sum() / (sw_sub.sum() + 1e-8)
+                else:
+                    gate_bce = F.binary_cross_entropy_with_logits(
+                        z_d.squeeze(-1), err_target, pos_weight=pos_w
+                    )
+                total_loss = total_loss + 0.25 * gate_bce
+                train_mask = z_d.squeeze(-1) > -1.2
+                sample_w = torch.sigmoid(z_d.detach().squeeze(-1))
             else:
-                total_loss = total_loss + level_loss
+                train_mask = torch.ones(x_sub.size(0), dtype=torch.bool, device=x.device)
+                sample_w = torch.ones(x_sub.size(0), device=x.device, dtype=x.dtype)
 
+            if not train_mask.any():
+                frontier_err_sq = parent_err_sq
+                active_idx = active_idx[:0]
+                break
+
+            tr_idx = active_idx[train_mask]
+            x_tr_sub = x_sub[train_mask]
+            h_tr_sub = h_parent_sub[train_mask]
+            y_target_tr = y_target_sub[train_mask]
+            y_parent_tr = y_parent_sub[train_mask]
+            eff_g_tr = (g_parent_sub[train_mask] * g_d[train_mask]).detach()
+            w_tr = sample_w[train_mask]
+
+            dy_d, h_next_tr = lvl.core(x_tr_sub, h_tr_sub)
+            target_res = y_target_tr - y_parent_tr
+
+            core_loss = (w_tr * (((dy_d - target_res) ** 2).mean(dim=-1))).sum() / (w_tr.sum() + 1e-6)
+            total_loss = total_loss + core_loss
+
+            y_level_tr = y_parent_tr + eff_g_tr * dy_d
             y_next = y_curr.clone()
-            y_next[active_idx] = y_level_sub
+            y_next[tr_idx] = y_level_tr
             y_curr = y_next
 
-            open_mask = g_d.squeeze(-1) > 0.0
-            if open_mask.any():
-                frontier_err_sq = level_err_sq[open_mask]
+            open_in_tr = g_d[train_mask].squeeze(-1) > 0.0
+            if open_in_tr.any():
+                frontier_err_sq = ((y_level_tr[open_in_tr] - y_target_tr[open_in_tr]) ** 2).mean(dim=-1)
+                active_idx = tr_idx[open_in_tr]
+                cum_g_act = eff_g_tr[open_in_tr]
+                h_curr = h_next_tr[open_in_tr]
             else:
-                frontier_err_sq = level_err_sq
-
-            active_idx = active_idx[open_mask]
-            cum_g_act = eff_g[open_mask]
-            h_curr = h_next_sub[open_mask]
+                frontier_err_sq = parent_err_sq
+                active_idx = active_idx[:0]
 
         self._last_frontier_sq_err = frontier_err_sq.detach()
         return total_loss, y_curr
+
+    def clip_gradients(self, max_norm: float = 2.0):
+        """Clips each multi-resolution level independently so coarse shock gradients never starve child cores."""
+        nn.utils.clip_grad_norm_(self.coarse.parameters(), max_norm)
+        for lvl in self.levels:
+            assert isinstance(lvl, RefinementLevel)
+            nn.utils.clip_grad_norm_(lvl.core.parameters(), max_norm)
+            if lvl.gate is not None:
+                nn.utils.clip_grad_norm_(lvl.gate.parameters(), max_norm)
 
     @torch.no_grad()
     def update_conflict_stats(self) -> ConflictStats:

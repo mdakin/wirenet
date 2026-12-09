@@ -193,7 +193,8 @@ def train_and_eval(
                 min_error_kurtosis=min_error_kurtosis,
             )
             if did_split:
-                opt.param_groups[-1]["birth_epoch"] = ep
+                for g in opt.param_groups:
+                    g.setdefault("birth_epoch", ep)
 
         _update_group_lrs(opt, ep, epochs)
         model.train()
@@ -208,16 +209,18 @@ def train_and_eval(
                 loss, _ = model.compute_training_loss(bx, by)
                 loss.backward()
                 model.update_conflict_stats()
+                model.clip_gradients(2.0)
             elif kind == "moe":
                 pred, lb = model(bx)
                 loss = F.mse_loss(pred, by) + 1e-2 * lb
                 loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             else:
                 pred = model(bx)
                 loss = F.mse_loss(pred, by)
                 loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), 2.0)
 
-            nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
 
         if kind == "amr":

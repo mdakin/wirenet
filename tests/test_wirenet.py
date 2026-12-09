@@ -212,3 +212,29 @@ def test_gates_and_baselines_shapes_and_flops():
     m_out, m_lb = moe(x)
     assert m_out.shape == (10, 1) and m_lb.item() > 0 and moe.active_flops_per_sample() > 0
     assert count_parameters(res) > 0
+
+
+def test_importance_weighted_active_amr_loss():
+    """Verify sample_weights in compute_training_loss preserves exact equivalence when uniform and scales coarse/gate loss cleanly."""
+    torch.manual_seed(19)
+    model = NeuralAMRNet(in_dim=6, out_dim=2, coarse_width=16, refine_width=16, max_levels=2)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    model.subdivide(opt)
+
+    x = torch.randn(32, 6)
+    y = torch.randn(32, 2)
+    w_uni = torch.ones(32)
+
+    loss_no_w, pred_a = model.compute_training_loss(x, y)
+    loss_uni_w, pred_b = model.compute_training_loss(x, y, sample_weights=w_uni)
+    assert torch.allclose(loss_no_w, loss_uni_w, atol=1e-5)
+    assert torch.allclose(pred_a, pred_b, atol=1e-6)
+
+    w_is = torch.cat([torch.ones(16), torch.full((16,), 0.15)])
+    opt.zero_grad()
+    loss_is, _ = model.compute_training_loss(x, y, sample_weights=w_is)
+    loss_is.backward()
+    model.clip_gradients(2.0)
+    assert model.coarse.in_proj.weight.grad is not None
+    assert model.levels[0].core.head.weight.grad is not None
+

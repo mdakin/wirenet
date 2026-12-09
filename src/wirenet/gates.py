@@ -62,7 +62,8 @@ class LocalizedZoomGate(nn.Module):
 
     @staticmethod
     def gate_from_logits(z: torch.Tensor) -> torch.Tensor:
-        return (2.0 * torch.sigmoid(z) - 1.0).clamp(0.0, 1.0)
+        # Exact 0.0 when z <= 0 (P <= 0.5); smooth collar on (0, 2.20); exact 1.0 on interior z >= 2.20
+        return (2.5 * torch.sigmoid(z) - 1.25).clamp(0.0, 1.0)
 
     def forward(
         self, x: torch.Tensor, h_prev: torch.Tensor | None = None
