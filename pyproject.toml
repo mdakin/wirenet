@@ -1,19 +1,22 @@
 [project]
 name = "wirenet"
-version = "0.1.0"
-description = "WireNet / Neural AMR: Manifold-Localized Neural Adaptive Mesh Refinement"
+version = "0.2.0"
+description = "WireNet / NeuralAMR: Manifold-Localized Neural Adaptive Mesh Refinement & Active Collocation"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "torch>=2.5.0",
     "numpy>=1.26.0",
     "matplotlib>=3.9.0",
-    "scikit-learn>=1.9.1",
+    "scikit-learn>=1.6.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
 ]
 
 [build-system]
@@ -23,10 +26,15 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/wirenet"]
 
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
+[tool.ruff]
+line-length = 120
+target-version = "py312"
 
-[tool.uv.sources]
-torch = { index = "pytorch-cpu" }
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true

@@ -7,7 +7,19 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-def draw_box(ax, x, y, w, h, title, subtitle="", facecolor="#e7f5ff", edgecolor="#1971c2", lw=2.0, title_color="#1a1a1a"):
+def draw_box(
+    ax,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    title: str,
+    subtitle: str = "",
+    facecolor: str = "#e7f5ff",
+    edgecolor: str = "#1971c2",
+    lw: float = 2.0,
+    title_color: str = "#1a1a1a",
+) -> None:
     box = patches.FancyBboxPatch(
         (x, y),
         w,
@@ -22,10 +34,18 @@ def draw_box(ax, x, y, w, h, title, subtitle="", facecolor="#e7f5ff", edgecolor=
     cy = y + h * (0.62 if subtitle else 0.50)
     ax.text(x + w / 2, cy, title, ha="center", va="center", fontsize=8.6, fontweight="bold", color=title_color, zorder=5)
     if subtitle:
-        ax.text(x + w / 2, y + h * 0.28, subtitle, ha="center", va="center", fontsize=7.3, color="#495057", zorder=5)
+        ax.text(x + w / 2, y + h * 0.28, subtitle, ha="center", va="center", fontsize=7.2, color="#495057", zorder=5)
 
 
-def draw_arrow(ax, p1, p2, rad=0.0, color="#1971c2", lw=1.9, ls="-"):
+def draw_arrow(
+    ax,
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    rad: float = 0.0,
+    color: str = "#1971c2",
+    lw: float = 1.9,
+    ls: str = "-",
+) -> None:
     arr = patches.FancyArrowPatch(
         p1,
         p2,
@@ -39,7 +59,7 @@ def draw_arrow(ax, p1, p2, rad=0.0, color="#1971c2", lw=1.9, ls="-"):
     ax.add_patch(arr)
 
 
-def generate_diagram():
+def generate_diagram() -> None:
     fig, axes = plt.subplots(1, 3, figsize=(18.0, 5.5), dpi=180)
     fig.patch.set_facecolor("white")
 
@@ -55,20 +75,20 @@ def generate_diagram():
     draw_box(
         ax, 0.14, 0.72, 0.72, 0.16,
         "Active Frontier Block (Depth d)",
-        "Single-pass per-sample gradient hooks: O(B·(D_in + D_out))",
+        "Exact weighted gradient hooks: O(B·(D_in + D_out))",
         facecolor="#e7f5ff", edgecolor="#1971c2", title_color="#1864ab",
     )
 
     draw_box(
         ax, 0.06, 0.43, 0.40, 0.18,
         "Directional Conflict",
-        "ρ = 1 − ||ḡ||² / E[||g_i||²] ≥ 0.78\n(Opposing sample pulls cancel)",
+        "ρ = 1 − ||ḡ_w||² / E_w[||g_i||²] ≥ 0.78\n(Opposing sample pulls cancel)",
         facecolor="#fff4e6", edgecolor="#d9480f", title_color="#d9480f",
     )
     draw_box(
         ax, 0.54, 0.43, 0.40, 0.18,
-        "Error Kurtosis Gate",
-        "κ = E[r⁴] / (E[r²])² ≥ 4.2\n(vs κ = 3.0 for Gaussian noise!)",
+        "Multi-Output Kurtosis",
+        "κ_w = Σ α_k E[r_k⁴]/(E[r_k²])² ≥ 4.2\n(Universal κ = 3.0 on Gaussian noise)",
         facecolor="#f3f0ff", edgecolor="#6741d9", title_color="#5f3dc4",
     )
 
@@ -93,19 +113,19 @@ def generate_diagram():
 
     ax.text(
         0.50, 0.06,
-        "Separates localized multi-scale bottlenecks from uniform IID noise\nwith dimensionless, scale-invariant statistics (zero hardcoded quotas)",
+        "Separates localized multi-scale bottlenecks from uniform IID noise\nacross arbitrary output dimensions & sample weights (zero hardcoded quotas)",
         ha="center", va="center", fontsize=7.8, color="#495057",
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#f8f9fa", edgecolor="#dee2e6"),
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8f9fa", "edgecolor": "#dee2e6"},
     )
 
     # =========================================================================
-    # Panel 2: Decoupled Multi-Resolution Refinement & Exact Skip
+    # Panel 2: Decoupled Multi-Resolution Refinement & C^2 Quintic Skip
     # =========================================================================
     ax = axes[1]
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.axis("off")
-    ax.set_title("2. Decoupled Refinement & Exact Skip", fontsize=11.5, fontweight="bold", pad=10, color="#c92a2a")
+    ax.set_title("2. Decoupled Refinement & C² Quintic Skip", fontsize=11.5, fontweight="bold", pad=10, color="#c92a2a")
 
     draw_box(
         ax, 0.12, 0.73, 0.54, 0.15,
@@ -116,28 +136,27 @@ def generate_diagram():
     ax.text(0.03, 0.80, "x", ha="center", va="center", fontsize=10, fontweight="bold")
     draw_arrow(ax, (0.06, 0.80), (0.11, 0.80), color="#2b8a3e")
 
-    # Stop-grad badge
     sg_circ = patches.Circle((0.40, 0.62), 0.042, facecolor="#fff9db", edgecolor="#e67700", lw=1.8, zorder=5)
     ax.add_patch(sg_circ)
     ax.text(0.40, 0.62, "sg", ha="center", va="center", fontsize=8.2, fontweight="bold", color="#d9480f", zorder=6)
     draw_arrow(ax, (0.40, 0.72), (0.40, 0.67), color="#e67700")
 
     draw_box(
-        ax, 0.10, 0.38, 0.31, 0.17,
-        "LocalizedZoomGate",
-        "g_d(x, h) = 0 on smooth region\n→ EXIT EARLY (skip d, d+1…)",
+        ax, 0.08, 0.37, 0.34, 0.18,
+        "C² Quintic Zoom Gate",
+        "g_d = ψ_C2(2.5σ(z_d)−1.25) = 0\nfor z_d ≤ 0 → EXIT EARLY",
         facecolor="#e7f5ff", edgecolor="#1971c2", title_color="#1864ab",
     )
     draw_box(
-        ax, 0.48, 0.35, 0.42, 0.22,
-        "Multi-Scale Core Δf_d",
-        "sin(ω_d W_f x) ⊕ SiLU(W_x x + W_h h)\nZero-init head → exact 0.0 birth jump",
+        ax, 0.47, 0.35, 0.44, 0.22,
+        "3-Way Multi-Scale Core Δf_d",
+        "¼ sin(ω_d z) ⊕ ¼ SiLU(ω_d z)/√ω_d ⊕ ½ SiLU(z)\nZero-init head → exact 0.0 birth jump",
         facecolor="#ffe3e3", edgecolor="#c92a2a", title_color="#a61e4d",
     )
 
-    draw_arrow(ax, (0.36, 0.59), (0.26, 0.56), color="#1971c2")
-    draw_arrow(ax, (0.44, 0.59), (0.62, 0.58), color="#c92a2a")
-    draw_arrow(ax, (0.42, 0.46), (0.47, 0.46), color="#c92a2a")
+    draw_arrow(ax, (0.36, 0.59), (0.25, 0.56), color="#1971c2")
+    draw_arrow(ax, (0.44, 0.59), (0.63, 0.58), color="#c92a2a")
+    draw_arrow(ax, (0.43, 0.46), (0.46, 0.46), color="#c92a2a")
 
     sum_circ = patches.Circle((0.84, 0.78), 0.045, facecolor="#f3f0ff", edgecolor="#6741d9", lw=2.0, zorder=5)
     ax.add_patch(sum_circ)
@@ -149,26 +168,25 @@ def generate_diagram():
 
     ax.text(
         0.50, 0.21,
-        "Scale-invariant gate equilibrium:  g_d*(x) > 0  ⇔  2 r_{d-1}(x)² > α · MSE_{d-1|active}",
-        ha="center", va="center", fontsize=8.0, fontweight="bold", color="#c92a2a",
+        "Self-supervised BCE error indicator:  z_d > 0  ⇔  P(e_{d-1}(x) > τ_eff · EMA_MSE | x) > 1/3",
+        ha="center", va="center", fontsize=7.8, fontweight="bold", color="#c92a2a",
     )
     ax.text(
         0.50, 0.06,
-        "Smooth ~80–85% domain exits at d=0 (1× FLOPs)\nHigh-frequency wavelets fire ONLY inside active pockets (zero global ripple)",
-        ha="center", va="center", fontsize=7.8, color="#495057",
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#f8f9fa", edgecolor="#dee2e6"),
+        "Smooth ~85% domain exits at d=0 (1× FLOPs); ψ_C2(t) = 6t⁵−15t⁴+10t³\npreserves exact 0.0 & 1.0 with continuous ∇²_x y_hat for 2nd-order PINNs",
+        ha="center", va="center", fontsize=7.7, color="#495057",
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8f9fa", "edgecolor": "#dee2e6"},
     )
 
     # =========================================================================
-    # Panel 3: Manifold-Localized AMR in High Dimensions (vs 2^D Octrees)
+    # Panel 3: Manifold-Localized AMR & Active Collocation in R^D
     # =========================================================================
     ax = axes[2]
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.axis("off")
-    ax.set_title("3. Manifold AMR in R^D (Beats 2^D Grids)", fontsize=11.5, fontweight="bold", pad=10, color="#2b8a3e")
+    ax.set_title("3. Manifold AMR & Active Querying in R^D", fontsize=11.5, fontweight="bold", pad=10, color="#2b8a3e")
 
-    # Background domain box
     dom = patches.FancyBboxPatch(
         (0.10, 0.20), 0.80, 0.68,
         boxstyle="round,pad=0.01,rounding_size=0.03",
@@ -176,34 +194,64 @@ def generate_diagram():
     )
     ax.add_patch(dom)
 
-    # Curved oblique shock manifold ribbon (Level 1: Omega_1, ~18% volume)
     ts = np.linspace(0.13, 0.87, 120)
     center_y = 0.30 + 0.52 * (ts - 0.13) + 0.09 * np.sin(5.0 * ts)
-    ax.fill_between(ts, np.clip(center_y - 0.11, 0.21, 0.87), np.clip(center_y + 0.11, 0.21, 0.87),
-                    color="#ffe8cc", edgecolor="#fd7e14", linewidth=1.6, zorder=2)
+    ax.fill_between(
+        ts,
+        np.clip(center_y - 0.11, 0.21, 0.87),
+        np.clip(center_y + 0.11, 0.21, 0.87),
+        color="#ffe8cc",
+        edgecolor="#fd7e14",
+        linewidth=1.6,
+        zorder=2,
+    )
 
-    # Nested stiff impact core along curved manifold (Level 2: Omega_2, ~4.5% volume)
     sub_mask = (ts >= 0.44) & (ts <= 0.72)
     ts_sub = ts[sub_mask]
     cy_sub = center_y[sub_mask]
-    ax.fill_between(ts_sub, cy_sub - 0.042, cy_sub + 0.042,
-                    color="#ffc9c9", edgecolor="#c92a2a", linewidth=2.0, zorder=3)
+    ax.fill_between(
+        ts_sub,
+        cy_sub - 0.042,
+        cy_sub + 0.042,
+        color="#ffc9c9",
+        edgecolor="#c92a2a",
+        linewidth=2.0,
+        zorder=3,
+    )
 
-    ax.text(0.28, 0.75, "Smooth Free-Flight (R^D)\nd = 0 only  (~80% states)\ng_1(x) = 0 → fast exit",
-            ha="center", va="center", fontsize=8.0, fontweight="bold", color="#2b8a3e", zorder=5)
-    ax.annotate("Level-1 Boundary Layer Ω_1\n(d = 1, ω_1 = 2.5)", xy=(0.31, 0.47), xytext=(0.56, 0.27),
-                ha="center", fontsize=7.9, fontweight="bold", color="#d9480f",
-                arrowprops=dict(arrowstyle="->", color="#d9480f", lw=1.6), zorder=6)
-    ax.annotate("Nested Stiff Shock Core Ω_2 ⊂ Ω_1\n(d = 2, ω_2 = 6.25)", xy=(0.58, 0.62), xytext=(0.45, 0.82),
-                ha="center", fontsize=7.9, fontweight="bold", color="#c92a2a",
-                arrowprops=dict(arrowstyle="->", color="#c92a2a", lw=1.6), zorder=6)
+    ax.text(
+        0.28, 0.75,
+        "Smooth Free-Flight (R^D)\nd = 0 only  (~85% states)\ng_1(x) = 0 → fast exit",
+        ha="center", va="center", fontsize=8.0, fontweight="bold", color="#2b8a3e", zorder=5,
+    )
+    ax.annotate(
+        "Level-1 Stiff Pocket Ω_1\n(d = 1, ω_1 = 2.2 + MIS Active Query)",
+        xy=(0.31, 0.47),
+        xytext=(0.56, 0.27),
+        ha="center",
+        fontsize=7.7,
+        fontweight="bold",
+        color="#d9480f",
+        arrowprops={"arrowstyle": "->", "color": "#d9480f", "lw": 1.6},
+        zorder=6,
+    )
+    ax.annotate(
+        "Nested Shock/Impact Core Ω_2 ⊂ Ω_1\n(d = 2, ω_2 = 4.84)",
+        xy=(0.58, 0.62),
+        xytext=(0.45, 0.82),
+        ha="center",
+        fontsize=7.8,
+        fontweight="bold",
+        color="#c92a2a",
+        arrowprops={"arrowstyle": "->", "color": "#c92a2a", "lw": 1.6},
+        zorder=6,
+    )
 
     ax.text(
         0.50, 0.06,
-        "In D = 12, spatial octrees need 2¹² = 4,096 cells (depth 1) & 16.7M (depth 2).\n"
-        "Learned gates carve curved oblique manifolds directly while ignoring noise dims.",
+        "Escapes 2^D octree blowup in D = 5–30 and focuses simulator/PDE queries\non g_1(x) > 0 with unbiased Multiple Importance Sampling (MIS) weights.",
         ha="center", va="center", fontsize=7.8, color="#495057",
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#f8f9fa", edgecolor="#dee2e6"),
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8f9fa", "edgecolor": "#dee2e6"},
     )
 
     plt.tight_layout(w_pad=1.3)

@@ -1,17 +1,22 @@
 """
-Localized Zoom Gate (Neural A-Posteriori Error Indicator)
-=========================================================
-Implements an input- and feature-conditioned gate `g_d(x, h_{d-1}) in [0, 1)` trained via
-self-supervised error-indicator estimation (`P(e_{d-1}(x) > tau * mean_e | x)`):
+Localized Zoom Gate (C^2-Smooth Neural A-Posteriori Error Indicator)
+====================================================================
+Implements an input- and feature-conditioned gate `g_d(x, h_{d-1}) in [0, 1]` trained via
+self-supervised error-indicator estimation (`P(e_{d-1}(x) > tau_eff * ref_mse | x)` with `pos_weight = 2.0`):
 
-  1. Exact Conditional Zero (`g(z) = clamp(2 * sigmoid(z) - 1, 0.0, 1.0)`):
-     Whenever predicted high-error probability `sigmoid(z) <= 0.5` (`z <= 0.0`), `g(z) == 0.0`
-     identically, enabling exact early exit that skips `Delta_f_d` and all deeper AMR levels.
-     Note: On any homoscedastic Gaussian noise background (`chi_1^2`), `P(e > 1.35 * mean_e) = 0.245 < 0.5`,
-     so the Bayes-optimal gate output is `0.0` everywhere on uniform noise.
+  1. Exact Conditional Zero + C^2-Smooth Quintic Hermite Collar:
+     Maps raw logit `z` to normalized collar coordinate `t = clamp(2.5 * sigmoid(z) - 1.25, 0.0, 1.0)`
+     and applies the quintic Hermite polynomial `psi_C2(t) = 6 t^5 - 15 t^4 + 10 t^3`:
+       - Exact `0.0` whenever `z <= 0.0` (`sigmoid(z) <= 0.5`), enabling exact early exit that skips
+         `Delta_f_d` and all deeper AMR levels.
+       - Exact `1.0` on interior active states `z >= ln(9) ≈ 2.197` (`sigmoid(z) >= 0.9`).
+       - Continuous 1st and 2nd spatial derivatives everywhere (`psi'(0) = psi''(0) = psi'(1) = psi''(1) = 0`),
+         eliminating boundary Dirac spikes in `nabla_x^2 y_hat` for 2nd-order PDE/PINN training.
+     Note: On any homoscedastic Gaussian noise background (`tau_refine = 1.65`), `P(chi_1^2 > 1.65) = 0.199 < 1/3`,
+     so with `pos_weight = 2.0` the Bayes-optimal logit satisfies `z* < 0` (`g = 0.0` everywhere on noise).
   2. 2-Hidden-Layer Geometry:
      Uses two lightweight SiLU layers (`in -> H -> H -> 1`) so a single gate cleanly carves
-     bounded pockets, disks, and curved oblique manifolds in `R^D` without hyperplane leakage.
+     bounded pockets, disks, and curved oblique submanifolds in `R^D` without hyperplane leakage.
 """
 
 from __future__ import annotations
@@ -23,7 +28,8 @@ import torch.nn.functional as F
 
 class LocalizedZoomGate(nn.Module):
     """
-    2-hidden-layer neural a-posteriori error gate producing `g = clamp(2 * sigmoid(z) - 1, 0, 1)`.
+    2-hidden-layer C^2-smooth neural a-posteriori error gate producing
+    `g = psi_C2(clamp(2.5 * sigmoid(z) - 1.25, 0, 1)) in [0, 1]`.
     """
 
     def __init__(
@@ -62,16 +68,17 @@ class LocalizedZoomGate(nn.Module):
 
     @staticmethod
     def gate_from_logits(z: torch.Tensor) -> torch.Tensor:
-        # Exact 0.0 when z <= 0 (P <= 0.5); smooth collar on (0, 2.20); exact 1.0 on interior z >= 2.20
-        return (2.5 * torch.sigmoid(z) - 1.25).clamp(0.0, 1.0)
+        # Exact 0.0 for z <= 0; C^2 quintic Hermite collar on (0, ln 9); exact 1.0 for z >= ln 9
+        t = (2.5 * torch.sigmoid(z) - 1.25).clamp(0.0, 1.0)
+        return t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
 
     def forward(
         self, x: torch.Tensor, h_prev: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Returns:
-          - `g`: `(B, 1)` gate value in `[0, 1)` hitting exact `0.0` whenever `z <= 0.0`.
-          - `z`: `(B, 1)` raw logits for a-posteriori error-indicator BCE supervision.
+          - `g`: `(..., 1)` C^2-smooth gate value in `[0, 1]` hitting exact `0.0` whenever `z <= 0.0`.
+          - `z`: `(..., 1)` raw logits for a-posteriori error-indicator BCE supervision.
         """
         z = self.logits(x, h_prev)
         g = self.gate_from_logits(z)

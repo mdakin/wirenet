@@ -2,8 +2,8 @@
 Experiment 01: Manifold-Localized Neural Adaptive Mesh Refinement (Falsification Suite)
 ======================================================================================
 Tests NeuralAMRNet honestly across 3 random seeds against uniform ResNetMLPs (Small/Med/Large),
-Global Multi-Scale Fourier MLPs, Flat Top-k MoE, Classical Spatial Partitioning, and single-factor
-ablations across three benchmarks:
+Global Multi-Scale Fourier MLPs, Sparse Residual Top-k MoE, Classical Spatial Partitioning, and
+orthogonal single-factor ablations across three benchmarks:
 
   Benchmark 1A — 2D Multi-Scale Adaptive Mesh (Visual & Pareto Probe):
     Smooth global background + localized Level-1 high-frequency bump (~18% area) + nested
@@ -21,9 +21,10 @@ ablations across three benchmarks:
 
 from __future__ import annotations
 
-from pathlib import Path
-import math
+import argparse
 import time
+from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -34,12 +35,13 @@ from sklearn.tree import DecisionTreeRegressor
 
 torch.set_num_threads(1)
 
-from wirenet import (
+from wirenet import (  # noqa: E402
     FlatMoE,
     MultiScaleFourierMLP,
     NeuralAMRNet,
     ResNetMLP,
     count_parameters,
+    update_amr_cosine_lr,
 )
 
 
@@ -82,16 +84,10 @@ def eval_12d_shock_manifold(X: torch.Tensor) -> torch.Tensor:
     p2 = s @ u2
     p3 = s @ u3
 
-    # Smooth global free-flight potential across 100% of state space
     smooth = 0.6 * torch.sin(2.2 * p1) + 0.45 * torch.cos(2.0 * p2) + 0.25 * (p3 ** 2)
-
-    # Curved oblique manifold phi(x) = 0 slicing across all 8 physical dimensions
     phi = p1 + 0.40 * (p2 ** 2) - 0.35
 
-    # Level-1 pre-contact boundary layer (~18% of states)
     lvl1 = 1.15 * torch.exp(-(phi ** 2) / 0.032) * torch.sin(9.0 * phi + 3.5 * p3)
-
-    # Level-2 stiff impact core (~4.5% of states)
     core_gate = torch.exp(-(phi ** 2) / 0.0045) * torch.sigmoid(8.0 * (p3 + 0.10))
     lvl2 = 1.20 * core_gate * torch.cos(22.0 * phi - 5.5 * p2)
     return (smooth + lvl1 + lvl2).unsqueeze(-1)
@@ -102,7 +98,6 @@ def make_task1b_12d_data(n_train: int = 6000, n_test: int = 2000, seed: int = 42
     N = n_train + n_test
     X = torch.empty(N, 12)
     X[:, :8].uniform_(-1.0, 1.0, generator=gen)
-    # 4 high-variance Gaussian distractor noise dimensions
     X[:, 8:12] = torch.randn(N, 4, generator=gen) * 1.2
     y = eval_12d_shock_manifold(X)
     return X[:n_train], y[:n_train], X[n_train:], y[n_train:]
@@ -121,22 +116,12 @@ def make_task1c_null_control(n_train: int = 4000, n_test: int = 2000, noise_std:
         + 0.25 * X[:, 4] * X[:, 5]
     ).unsqueeze(-1)
     y_tr_noisy = clean_y[:n_train] + torch.randn(n_train, 1, generator=gen) * noise_std
-    # Evaluate on clean ground-truth f_smooth(X_te) so noise overfitting increases Test MSE!
     return X[:n_train], y_tr_noisy, X[n_train:], clean_y[n_train:]
 
 
 # =====================================================================
 # Unified Training & Evaluation Runner
 # =====================================================================
-def _update_group_lrs(optimizer: torch.optim.Optimizer, epoch: int, total_epochs: int):
-    for group in optimizer.param_groups:
-        init_lr = group.get("initial_lr", group["lr"])
-        birth = group.get("birth_epoch", 1)
-        span = max(1, total_epochs - birth + 1)
-        prog = min(max((epoch - birth) / float(span), 0.0), 1.0)
-        group["lr"] = init_lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
-
-
 def train_and_eval(
     kind: str,
     builder,
@@ -151,7 +136,7 @@ def train_and_eval(
     min_conflict_ratio: float = 0.78,
     min_error_kurtosis: float = 4.2,
     seed: int = 0,
-) -> dict:
+) -> dict[str, Any]:
     torch.manual_seed(seed)
     np.random.seed(seed)
 
@@ -162,7 +147,6 @@ def train_and_eval(
         mse = F.mse_loss(pred_te, y_te).item()
         depth = float(reg.get_depth())
         n_leaves = int(reg.get_n_leaves())
-        # Tree traversal: ~1 comparison per depth level; model storage ~2 floats per node
         return {
             "model": reg,
             "params": int(reg.tree_.node_count * 2),
@@ -184,7 +168,7 @@ def train_and_eval(
     for ep in range(1, epochs + 1):
         if kind == "amr":
             assert isinstance(model, NeuralAMRNet)
-            did_split = model.maybe_subdivide(
+            model.maybe_subdivide(
                 epoch=ep,
                 optimizer=opt,
                 lr=lr,
@@ -192,11 +176,8 @@ def train_and_eval(
                 min_conflict_ratio=min_conflict_ratio,
                 min_error_kurtosis=min_error_kurtosis,
             )
-            if did_split:
-                for g in opt.param_groups:
-                    g.setdefault("birth_epoch", ep)
 
-        _update_group_lrs(opt, ep, epochs)
+        update_amr_cosine_lr(opt, ep, epochs)
         model.train()
         perm = torch.randperm(n_train)
         for start in range(0, n_train, batch_size):
@@ -224,6 +205,7 @@ def train_and_eval(
             opt.step()
 
         if kind == "amr":
+            assert isinstance(model, NeuralAMRNet)
             model.step_epoch()
 
     model.eval()
@@ -238,6 +220,7 @@ def train_and_eval(
             zoom_rates = stats.level_zoom_rates
             subdiv_log = model.subdivision_log
         elif kind == "moe":
+            assert isinstance(model, FlatMoE)
             pred_te, _ = model(X_te)
             test_mse = F.mse_loss(pred_te, y_te).item()
             active_flops = model.active_flops_per_sample()
@@ -246,7 +229,7 @@ def train_and_eval(
         else:
             pred_te = model(X_te)
             test_mse = F.mse_loss(pred_te, y_te).item()
-            active_flops = model.flops_per_sample()
+            active_flops = float(model.flops_per_sample())
             max_flops = active_flops
             num_levels, zoom_rates, subdiv_log = 0, [], []
 
@@ -262,7 +245,7 @@ def train_and_eval(
     }
 
 
-def summarize_runs(name: str, runs: list[dict]) -> dict:
+def summarize_runs(name: str, runs: list[dict[str, Any]]) -> dict[str, Any]:
     mses = np.array([r["test_mse"] for r in runs])
     aflops = np.array([r["active_flops"] for r in runs])
     mflops = np.array([r["max_flops"] for r in runs])
@@ -302,7 +285,7 @@ def summarize_runs(name: str, runs: list[dict]) -> dict:
 # =====================================================================
 # Runners & Visual Diagnostics
 # =====================================================================
-def run_benchmark_1a(seeds: list[int], out_dir: Path) -> list[dict]:
+def run_benchmark_1a(seeds: list[int], out_dir: Path) -> list[dict[str, Any]]:
     print("\n" + "=" * 124, flush=True)
     print("BENCHMARK 1A: 2D Multi-Scale Adaptive Mesh Regression (Smooth Global + Level-1 Bump + Nested Level-2 Pocket)", flush=True)
     print("=" * 124, flush=True)
@@ -315,39 +298,41 @@ def run_benchmark_1a(seeds: list[int], out_dir: Path) -> list[dict]:
         ("MultiScaleFourierMLP (Global)", "dense", lambda: MultiScaleFourierMLP(2, 1, width=36, num_blocks=2)),
         ("FlatMoE (6x26, top-2)", "moe", lambda: FlatMoE(2, 1, num_experts=6, top_k=2, expert_hidden=26)),
         (
-            "NeuralAMR (Ablation: Co-Adapted)",
+            "NeuralAMR (Ablation: Cost-Penalized)",
             "amr",
-            lambda: NeuralAMRNet(2, 1, coarse_width=20, refine_width=26, max_levels=2, alpha_cost=0.45, detach_coarse=False),
+            lambda: NeuralAMRNet(
+                2, 1, coarse_width=20, refine_width=26, refine_blocks=2, max_levels=2,
+                alpha_cost=0.45, detach_coarse=False, gate_mode="cost_penalized",
+            ),
         ),
         (
             "NeuralAMR (Ablation: Uniform g=1)",
             "amr",
-            lambda: NeuralAMRNet(2, 1, coarse_width=20, refine_width=26, max_levels=2, always_open_gates=True),
+            lambda: NeuralAMRNet(2, 1, coarse_width=20, refine_width=26, refine_blocks=2, max_levels=2, always_open_gates=True),
         ),
         (
             "NeuralAMR (Self-Refining d<=2)",
             "amr",
-            lambda: NeuralAMRNet(2, 1, coarse_width=20, refine_width=26, max_levels=2, alpha_cost=0.45),
+            lambda: NeuralAMRNet(2, 1, coarse_width=20, refine_width=26, refine_blocks=2, max_levels=2),
         ),
     ]
 
-    summaries = []
+    summaries: list[dict[str, Any]] = []
     for name, kind, builder in specs:
         runs = []
-        for s in seeds:
+        for seed in seeds:
             r = train_and_eval(
                 kind, builder, X_tr, y_tr, X_te, y_te,
-                epochs=120, batch_size=512, lr=1.1e-2, min_epochs_before_split=24, seed=s,
+                epochs=120, batch_size=512, lr=1.1e-2, min_epochs_before_split=24, seed=seed,
             )
             r["kind_tag"] = kind
             runs.append(r)
         summaries.append(summarize_runs(name, runs))
 
-    amr_sum = next(s for s in summaries if s["name"] == "NeuralAMR (Self-Refining d<=2)")
+    amr_sum = next(sm for sm in summaries if sm["name"] == "NeuralAMR (Self-Refining d<=2)")
     best_run = amr_sum["runs"][0]
     print(f"\n  [Seed 0 NeuralAMR] Autonomous Subdivision Log: {best_run['subdiv_log']}", flush=True)
 
-    # Plot 4-Panel 2D AMR Diagnostic & Pareto Curve
     amr_model: NeuralAMRNet = best_run["model"]
     grid_n = 140
     xs = torch.linspace(-1.0, 1.0, grid_n)
@@ -359,7 +344,9 @@ def run_benchmark_1a(seeds: list[int], out_dir: Path) -> list[dict]:
         pred = amr_model(pts).reshape(grid_n, grid_n).numpy()
         err = np.abs(gt - pred)
         diag = amr_model.inspect_gates(pts)
-        depth_map = diag["active_depth"].reshape(grid_n, grid_n).numpy()  # type: ignore[union-attr]
+        depth_tensor = diag["active_depth"]
+        assert isinstance(depth_tensor, torch.Tensor)
+        depth_map = depth_tensor.reshape(grid_n, grid_n).numpy()
 
     fig, axes = plt.subplots(1, 4, figsize=(20.5, 4.6), dpi=160)
     im0 = axes[0].imshow(gt, origin="lower", extent=(-1, 1, -1, 1), cmap="RdBu_r")
@@ -377,10 +364,10 @@ def run_benchmark_1a(seeds: list[int], out_dir: Path) -> list[dict]:
     plt.colorbar(im2, ax=axes[2], fraction=0.046)
 
     ax = axes[3]
-    res_pts = [s for s in summaries if s["name"].startswith("ResNetMLP")]
+    res_pts = [sm for sm in summaries if sm["name"].startswith("ResNetMLP")]
     ax.plot(
-        [s["active_flops_mean"] for s in res_pts],
-        [s["mse_mean"] for s in res_pts],
+        [sm["active_flops_mean"] for sm in res_pts],
+        [sm["mse_mean"] for sm in res_pts],
         "--o",
         color="#495057",
         lw=1.8,
@@ -389,24 +376,24 @@ def run_benchmark_1a(seeds: list[int], out_dir: Path) -> list[dict]:
     style_map = {
         "MultiScaleFourierMLP (Global)": ("s", "#1971c2"),
         "FlatMoE (6x26, top-2)": ("^", "#e67700"),
-        "NeuralAMR (Ablation: Co-Adapted)": ("v", "#ae3ec9"),
+        "NeuralAMR (Ablation: Cost-Penalized)": ("v", "#ae3ec9"),
         "NeuralAMR (Ablation: Uniform g=1)": ("D", "#2b8a3e"),
         "NeuralAMR (Self-Refining d<=2)": ("*", "#c92a2a"),
     }
-    for s in summaries:
-        if s["name"] in style_map:
-            mk, col = style_map[s["name"]]
+    for sm in summaries:
+        if sm["name"] in style_map:
+            mk, col = style_map[sm["name"]]
             ms = 12 if mk == "*" else 7.5
             ax.errorbar(
-                s["active_flops_mean"],
-                s["mse_mean"],
-                xerr=s["active_flops_std"],
-                yerr=s["mse_std"],
+                sm["active_flops_mean"],
+                sm["mse_mean"],
+                xerr=sm["active_flops_std"],
+                yerr=sm["mse_std"],
                 fmt=mk,
                 color=col,
                 markersize=ms,
                 capsize=3,
-                label=s["name"],
+                label=sm["name"],
             )
     ax.set_yscale("log")
     ax.set_xlabel("Avg Active FLOPs / Sample")
@@ -423,7 +410,7 @@ def run_benchmark_1a(seeds: list[int], out_dir: Path) -> list[dict]:
     return summaries
 
 
-def run_benchmark_1b(seeds: list[int], out_dir: Path) -> list[dict]:
+def run_benchmark_1b(seeds: list[int]) -> list[dict[str, Any]]:
     print("\n" + "=" * 124, flush=True)
     print("BENCHMARK 1B: 12D Curved Oblique Shock / Contact Manifold + 4D Noise (Where 2^D Spatial Octrees Blow Up)", flush=True)
     print("=" * 124, flush=True)
@@ -439,33 +426,33 @@ def run_benchmark_1b(seeds: list[int], out_dir: Path) -> list[dict]:
         (
             "NeuralAMR (Ablation: Uniform g=1)",
             "amr",
-            lambda: NeuralAMRNet(12, 1, coarse_width=24, refine_width=32, max_levels=2, always_open_gates=True),
+            lambda: NeuralAMRNet(12, 1, coarse_width=24, refine_width=32, refine_blocks=2, max_levels=2, always_open_gates=True),
         ),
         (
             "NeuralAMR (Self-Refining d<=2)",
             "amr",
-            lambda: NeuralAMRNet(12, 1, coarse_width=24, refine_width=32, max_levels=2, alpha_cost=0.45),
+            lambda: NeuralAMRNet(12, 1, coarse_width=24, refine_width=32, refine_blocks=2, max_levels=2),
         ),
     ]
 
-    summaries = []
+    summaries: list[dict[str, Any]] = []
     for name, kind, builder in specs:
         runs = []
-        for s in seeds:
+        for seed in seeds:
             r = train_and_eval(
                 kind, builder, X_tr, y_tr, X_te, y_te,
-                epochs=120, batch_size=512, lr=1.0e-2, min_epochs_before_split=24, seed=s,
+                epochs=120, batch_size=512, lr=1.0e-2, min_epochs_before_split=24, seed=seed,
             )
             r["kind_tag"] = kind
             runs.append(r)
         summaries.append(summarize_runs(name, runs))
 
-    amr_sum = next(s for s in summaries if s["name"] == "NeuralAMR (Self-Refining d<=2)")
+    amr_sum = next(sm for sm in summaries if sm["name"] == "NeuralAMR (Self-Refining d<=2)")
     print(f"\n  [Seed 0 12D NeuralAMR] Autonomous Subdivision Log: {amr_sum['runs'][0]['subdiv_log']}", flush=True)
     return summaries
 
 
-def run_benchmark_1c_null_control(seeds: list[int]) -> list[dict]:
+def run_benchmark_1c_null_control(seeds: list[int]) -> list[dict[str, Any]]:
     print("\n" + "=" * 124, flush=True)
     print("BENCHMARK 1C (NULL CONTROL): 8D Globally Smooth + Homoscedastic Noise (sigma=0.20) — Should NOT Subdivide!", flush=True)
     print("=" * 124, flush=True)
@@ -478,17 +465,17 @@ def run_benchmark_1c_null_control(seeds: list[int]) -> list[dict]:
         (
             "NeuralAMR (Self-Refining d<=2)",
             "amr",
-            lambda: NeuralAMRNet(8, 1, coarse_width=24, refine_width=28, max_levels=2, alpha_cost=0.45),
+            lambda: NeuralAMRNet(8, 1, coarse_width=24, refine_width=28, refine_blocks=2, max_levels=2),
         ),
     ]
 
-    summaries = []
+    summaries: list[dict[str, Any]] = []
     for name, kind, builder in specs:
         runs = []
-        for s in seeds:
+        for seed in seeds:
             r = train_and_eval(
                 kind, builder, X_tr, y_tr, X_te, y_te_clean,
-                epochs=100, batch_size=512, lr=8e-3, min_epochs_before_split=24, seed=s,
+                epochs=100, batch_size=512, lr=8e-3, min_epochs_before_split=24, seed=seed,
             )
             r["kind_tag"] = kind
             runs.append(r)
@@ -496,17 +483,16 @@ def run_benchmark_1c_null_control(seeds: list[int]) -> list[dict]:
     return summaries
 
 
-def plot_highd_and_null(sum_1b: list[dict], sum_1c: list[dict], out_dir: Path):
+def plot_highd_and_null(sum_1b: list[dict[str, Any]], sum_1c: list[dict[str, Any]], out_dir: Path) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.0), dpi=160)
 
-    # Panel 1: 12D Stiff Shock Manifold Pareto (exclude spatial tree outlier from zoom or annotate it)
     ax = axes[0]
-    neural_1b = [s for s in sum_1b if not s["name"].startswith("Spatial Partition")]
-    tree_1b = next(s for s in sum_1b if s["name"].startswith("Spatial Partition"))
-    res_pts = [s for s in neural_1b if s["name"].startswith("ResNetMLP")]
+    neural_1b = [sm for sm in sum_1b if not sm["name"].startswith("Spatial Partition")]
+    tree_1b = next(sm for sm in sum_1b if sm["name"].startswith("Spatial Partition"))
+    res_pts = [sm for sm in neural_1b if sm["name"].startswith("ResNetMLP")]
     ax.plot(
-        [s["active_flops_mean"] for s in res_pts],
-        [s["mse_mean"] for s in res_pts],
+        [sm["active_flops_mean"] for sm in res_pts],
+        [sm["mse_mean"] for sm in res_pts],
         "--o",
         color="#495057",
         lw=1.8,
@@ -518,20 +504,20 @@ def plot_highd_and_null(sum_1b: list[dict], sum_1c: list[dict], out_dir: Path):
         "NeuralAMR (Ablation: Uniform g=1)": ("D", "#2b8a3e"),
         "NeuralAMR (Self-Refining d<=2)": ("*", "#c92a2a"),
     }
-    for s in neural_1b:
-        if s["name"] in style_map:
-            mk, col = style_map[s["name"]]
+    for sm in neural_1b:
+        if sm["name"] in style_map:
+            mk, col = style_map[sm["name"]]
             ms = 12.5 if mk == "*" else 7.5
             ax.errorbar(
-                s["active_flops_mean"],
-                s["mse_mean"],
-                xerr=s["active_flops_std"],
-                yerr=s["mse_std"],
+                sm["active_flops_mean"],
+                sm["mse_mean"],
+                xerr=sm["active_flops_std"],
+                yerr=sm["mse_std"],
                 fmt=mk,
                 color=col,
                 markersize=ms,
                 capsize=3,
-                label=s["name"],
+                label=sm["name"],
             )
     ax.set_yscale("log")
     ax.set_xlabel("Avg Active FLOPs / Sample")
@@ -544,15 +530,14 @@ def plot_highd_and_null(sum_1b: list[dict], sum_1c: list[dict], out_dir: Path):
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=7.8, loc="upper right")
 
-    # Panel 2: 1C Null Control Bar Chart (Clean Test MSE & Active FLOPs)
     ax2 = axes[1]
-    names = [s["name"].replace(" (Global)", "").replace(" (Self-Refining d<=2)", "\n(0 False Splits!)") for s in sum_1c]
+    names = [sm["name"].replace(" (Global)", "").replace(" (Self-Refining d<=2)", "\n(0 False Splits!)") for sm in sum_1c]
     x = np.arange(len(names))
     colors = ["#495057", "#868e96", "#1971c2", "#2b8a3e"]
     bars = ax2.bar(
         x,
-        [s["mse_mean"] for s in sum_1c],
-        yerr=[s["mse_std"] for s in sum_1c],
+        [sm["mse_mean"] for sm in sum_1c],
+        yerr=[sm["mse_std"] for sm in sum_1c],
         color=colors,
         capsize=4,
         width=0.52,
@@ -562,31 +547,37 @@ def plot_highd_and_null(sum_1b: list[dict], sum_1c: list[dict], out_dir: Path):
     ax2.set_ylabel("Clean Ground-Truth Test MSE (lower = less noise overfitting)")
     ax2.set_title("1C Null Control: Smooth Target + IID Noise (sigma=0.20)", fontweight="bold", fontsize=9.8)
     ax2.grid(axis="y", alpha=0.3)
-    for idx, (b, s) in enumerate(zip(bars, sum_1c)):
+    for idx, (b, sm) in enumerate(zip(bars, sum_1c)):
         ax2.text(
             b.get_x() + b.get_width() / 2,
-            s["mse_mean"] + s["mse_std"] + 0.0004,
-            f"MSE {s['mse_mean']:.4f}\n({s['active_flops_mean']/1000:.1f}K FLOPs)",
+            sm["mse_mean"] + sm["mse_std"] + 0.0004,
+            f"MSE {sm['mse_mean']:.4f}\n({sm['active_flops_mean']/1000:.1f}K FLOPs)",
             ha="center",
             fontsize=7.8,
             fontweight="bold" if idx == 3 else "normal",
         )
-    ax2.set_ylim(0, max(s["mse_mean"] + s["mse_std"] for s in sum_1c) * 1.32)
+    ax2.set_ylim(0, max(sm["mse_mean"] + sm["mse_std"] for sm in sum_1c) * 1.32)
 
     plt.tight_layout()
     out_path = out_dir / "exp01_highd_and_null_control.png"
     plt.savefig(out_path, dpi=160)
     plt.close(fig)
-    print(f"  Saved 12D & Null-Control diagnostic plot -> {out_path}")
+    print(f"  Saved 12D & Null-Control diagnostic plot -> {out_path}", flush=True)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bench", choices=["all", "1a", "1b1c"], default="all")
+    args = parser.parse_args()
+
     t0 = time.perf_counter()
     out_dir = Path("outputs")
     out_dir.mkdir(exist_ok=True)
     seeds = [0, 1, 2]
-    s1a = run_benchmark_1a(seeds, out_dir)
-    s1b = run_benchmark_1b(seeds, out_dir)
-    s1c = run_benchmark_1c_null_control(seeds)
-    plot_highd_and_null(s1b, s1c, out_dir)
-    print(f"\nCompleted Neural AMR Falsification Suite (3 seeds) in {time.perf_counter() - t0:.1f}s")
+    if args.bench in ("all", "1a"):
+        run_benchmark_1a(seeds, out_dir)
+    if args.bench in ("all", "1b1c"):
+        s1b = run_benchmark_1b(seeds)
+        s1c = run_benchmark_1c_null_control(seeds)
+        plot_highd_and_null(s1b, s1c, out_dir)
+    print(f"\nCompleted Neural AMR Falsification Suite ({args.bench}, 3 seeds) in {time.perf_counter() - t0:.1f}s", flush=True)

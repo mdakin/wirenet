@@ -1,28 +1,30 @@
 """
-Exact Within-Batch Per-Sample Gradient Conflict & Residual Kurtosis Monitor
-===========================================================================
+Exact Within-Batch Per-Sample Gradient Conflict & Multi-Output Kurtosis Monitor
+===============================================================================
 Measures whether a module has hit a genuine localized representational bottleneck without
 expensive per-sample backpropagation loops:
 
-  1. Exact Per-Sample Gradient Directional Conflict (`conflict_ratio` in [0, 1]):
-     For any per-sample feedforward linear layer `y_i = W x_i + b` evaluated on `B` samples,
-     let `u_i = dL / dy_i` be the backpropagated output gradient. Because `W.grad = sum_i u_i x_i^T`
-     is the sample-mean parameter gradient `g_bar` of `v_i = B * (u_i x_i^T, u_i)`, the exact
-     per-sample squared gradient norm is:
-         ||v_i||_2^2 = B^2 * ||u_i||_2^2 * (||x_i||_2^2 + 1_{bias})
-     Hence the exact within-batch directional variance is:
-         Var_batch(v) = (1 / B) * sum_{i=1}^B ||v_i||_2^2 - ||g_bar||_2^2 >= 0
-     and the dimensionless cancellation fraction is:
-         rho_conflict = 1 - ||g_bar||_2^2 / ((1 / B) * sum_i ||v_i||_2^2 + eps) in [0, 1].
-     - Early coherent descent: samples agree on gradient direction -> `rho_conflict` is low.
-     - Capacity bottleneck: opposing samples cancel out -> `rho_conflict -> 1.0`.
+  1. Exact Weighted Per-Sample Gradient Directional Conflict (`conflict_ratio` in [0, 1]):
+     For any per-sample feedforward linear layer `y_i = W x_i + b` evaluated on `B` samples
+     under normalized sample weights `w_tilde_i >= 0` (`sum_i w_tilde_i = 1`, default `1 / B`),
+     let `u_i = dL / dy_i = w_tilde_i * (dl_i / dy_i)` be the backpropagated output gradient.
+     Because `(W.grad, b.grad) = sum_i w_tilde_i g_i = g_bar` is the weighted mean of individual
+     unweighted sample gradients `g_i = (1 / w_tilde_i) * (u_i x_i^T, u_i)`, the exact weighted
+     second moment is:
+         E_{w_tilde}[||g_i||_2^2] = sum_{i: w_tilde_i > 0} (||u_i||_2^2 / w_tilde_i) * (||x_i||_2^2 + 1_{bias})
+     By Jensen's inequality on the probability measure `w_tilde`, the within-batch variance satisfies:
+         Var_{w_tilde}(g) = E_{w_tilde}[||g_i||_2^2] - ||g_bar||_2^2 >= 0
+     with equality (`rho_conflict = 0.0`) iff `g_i == g_bar` on `supp(w_tilde)`, regardless of weight skew.
 
-  2. Residual Error Kurtosis (`error_kurtosis = E[e^4] / (E[e^2])^2`):
-     Separates *localized multi-scale pockets* from *uniform homoscedastic noise*:
-     - Uniform Gaussian noise `N(0, sigma^2)` everywhere has universal kurtosis `kappa = 3.0`
-       regardless of `sigma` or input dimension `D` (should NOT subdivide).
-     - Localized sharp pocket covering fraction `p` of the manifold has `kappa ~ 1 / p >> 3.0`
-       (triggers AMR subdivision).
+  2. Dimension-Invariant Multi-Output Residual Kurtosis (`compute_error_kurtosis`):
+     Separates *localized multi-scale pockets* from *uniform homoscedastic noise* across any
+     output dimension `K = out_dim >= 1`:
+     - Averaging squared errors across `K > 1` outputs first would turn Gaussian residuals into
+       `(sigma^2 / K) * chi_K^2`, collapsing kurtosis to `1 + 2 / K`.
+     - Instead, computing MSE-weighted channel-wise fourth-to-second moment ratios
+       `sum_k alpha_k * E_w[r_{i,k}^4] / (E_w[r_{i,k}^2])^2` preserves the exact universal null
+       expectation `kappa = 3.0` for any `K >= 1`, per-channel noise scales, or channel correlations,
+       while yielding `kappa ~ 1 / p >> 3.0` on localized pockets occupying domain fraction `p`.
 """
 
 from __future__ import annotations
@@ -43,34 +45,97 @@ class ConflictStats:
     steps_recorded: int
 
 
-def compute_error_kurtosis(per_sample_sq_error: torch.Tensor, eps: float = 1e-12) -> float:
+def compute_error_kurtosis(
+    per_sample_sq_error: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+    eps: float = 1e-12,
+) -> float:
     """
-    Computes standardized fourth moment `E[r^4] / (E[r^2])^2` from per-sample squared errors `r_i^2`.
-    For homoscedastic 1D Gaussian residuals `r_i ~ N(0, sigma^2)`, this equals 3.0.
-    For localized pockets occupying fraction `p` of the domain, this scales as `~ 1 / p >> 3.0`.
+    Computes MSE-weighted channel-wise standardized fourth moment from squared errors `r_{i,k}^2`
+    of shape `(N,)` or `(..., K)`.
+    - For homoscedastic Gaussian residuals in ANY output dimension `K >= 1`, expectation is `3.0`.
+    - For localized pockets occupying fraction `p` of the domain, scales as `~ 1 / p >> 3.0`.
     """
-    e2 = per_sample_sq_error.detach().float().reshape(-1)
-    if e2.numel() < 4:
+    raw = per_sample_sq_error.detach().float()
+    if raw.dim() <= 1:
+        e2 = raw.reshape(-1, 1)
+    else:
+        e2 = raw.reshape(-1, raw.size(-1))
+
+    n_samples = e2.size(0)
+    if n_samples < 4:
         return 1.0
-    mean_e2 = float(e2.mean().item())
-    if mean_e2 <= eps:
+
+    if sample_weights is not None:
+        w = sample_weights.detach().float().reshape(-1).to(device=e2.device)
+        w_sum = float(w.sum().item())
+        if w.numel() == n_samples and w_sum > eps:
+            nw = (w / w_sum).unsqueeze(-1)
+            mean_e2 = (nw * e2).sum(dim=0)
+            mean_e4 = (nw * (e2 * e2)).sum(dim=0)
+        else:
+            mean_e2 = e2.mean(dim=0)
+            mean_e4 = (e2 * e2).mean(dim=0)
+    else:
+        mean_e2 = e2.mean(dim=0)
+        mean_e4 = (e2 * e2).mean(dim=0)
+
+    total_mse = float(mean_e2.sum().item())
+    if total_mse <= eps:
         return 1.0
-    mean_e4 = float((e2 * e2).mean().item())
-    return mean_e4 / (mean_e2 * mean_e2 + eps)
+
+    kurt_k = torch.where(
+        mean_e2 > eps,
+        mean_e4 / (mean_e2 * mean_e2 + eps),
+        torch.ones_like(mean_e2),
+    )
+    alpha_k = mean_e2 / (total_mse + eps)
+    return float((alpha_k * kurt_k).sum().item())
+
+
+def effective_output_dim(
+    per_sample_sq_error: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+    eps: float = 1e-12,
+) -> float:
+    """
+    Participation ratio `(sum_k mse_k)^2 / sum_k mse_k^2 in [1, K]` of channel residual variances,
+    matching the effective degrees of freedom of `(1/K) sum_k r_{i,k}^2` under Gaussian residuals.
+    """
+    raw = per_sample_sq_error.detach().float()
+    if raw.dim() <= 1 or raw.size(-1) == 1:
+        return 1.0
+    e2 = raw.reshape(-1, raw.size(-1))
+    if sample_weights is not None:
+        w = sample_weights.detach().float().reshape(-1).to(device=e2.device)
+        w_sum = float(w.sum().item())
+        if w.numel() == e2.size(0) and w_sum > eps:
+            mean_k = ((w / w_sum).unsqueeze(-1) * e2).sum(dim=0)
+        else:
+            mean_k = e2.mean(dim=0)
+    else:
+        mean_k = e2.mean(dim=0)
+
+    sum_m = float(mean_k.sum().item())
+    if sum_m <= eps:
+        return 1.0
+    sum_m2 = float((mean_k * mean_k).sum().item())
+    k_eff = (sum_m * sum_m) / (sum_m2 + eps)
+    return min(max(k_eff, 1.0), float(e2.size(-1)))
 
 
 class ConflictMonitor:
     """
-    Lightweight forward/backward hook monitor computing exact within-batch per-sample gradient
-    conflict across all `nn.Linear` layers of a target module.
+    Lightweight forward/backward hook monitor computing exact within-batch (uniform or weighted)
+    per-sample gradient conflict across all `nn.Linear` layers of a target module.
     """
 
     def __init__(self, module: nn.Module, ema_decay: float = 0.85):
         self.module = module
         self.ema_decay = ema_decay
         self._handles: list[torch.utils.hooks.RemovableHandle] = []
-        self._act_sq: dict[nn.Linear, torch.Tensor] = {}
         self._batch_sample_energy: dict[nn.Linear, float] = {}
+        self._norm_weights: torch.Tensor | None = None
         self._linear_layers: list[nn.Linear] = []
         self._num_params: int = 0
 
@@ -82,12 +147,36 @@ class ConflictMonitor:
         self._attach()
 
     def _attach(self):
+        h_pre = self.module.register_forward_pre_hook(self._root_pre_hook)
+        self._handles.append(h_pre)
         for mod in self.module.modules():
             if isinstance(mod, nn.Linear):
                 self._linear_layers.append(mod)
                 self._num_params += mod.weight.numel() + (mod.bias.numel() if mod.bias is not None else 0)
                 h_fwd = mod.register_forward_hook(self._make_fwd_hook(mod))
                 self._handles.append(h_fwd)
+
+    def _root_pre_hook(self, _mod: nn.Module, _inputs: tuple[torch.Tensor, ...]):
+        if not _mod.training or not torch.is_grad_enabled():
+            return
+        # Reset stale energy automatically at the start of a fresh gradient pass (after zero_grad)
+        if self._linear_layers:
+            g0 = self._linear_layers[0].weight.grad
+            if g0 is None or float(g0.detach().abs().max().item()) == 0.0:
+                self._batch_sample_energy.clear()
+
+    def prepare_batch(self, sample_weights: torch.Tensor | None = None):
+        """
+        Resets per-batch hook energy and registers non-uniform sample weights `w_i >= 0`
+        when the monitored module's scalar loss is `(w * l).sum() / w.sum()`.
+        """
+        self._batch_sample_energy.clear()
+        if sample_weights is None:
+            self._norm_weights = None
+            return
+        w = sample_weights.detach().float().reshape(-1)
+        w_sum = float(w.sum().item())
+        self._norm_weights = (w / w_sum) if (w.numel() > 0 and w_sum > 1e-12) else None
 
     def _make_fwd_hook(self, layer: nn.Linear):
         def _hook(_mod: nn.Module, inputs: tuple[torch.Tensor, ...], output: torch.Tensor):
@@ -107,7 +196,17 @@ class ConflictMonitor:
                 if B == 0 or a_sq.size(0) != B:
                     return
                 u_sq = (u * u).sum(dim=-1)
-                mean_sample_sq = float(B) * float((u_sq * a_sq).sum().item())
+                nw = self._norm_weights
+                if nw is not None and nw.numel() == B:
+                    nw_dev = nw.to(device=u_sq.device, dtype=u_sq.dtype)
+                    inv_nw = torch.where(
+                        nw_dev > 1e-12,
+                        1.0 / nw_dev.clamp_min(1e-12),
+                        torch.zeros_like(nw_dev),
+                    )
+                    mean_sample_sq = float((u_sq * a_sq * inv_nw).sum().item())
+                else:
+                    mean_sample_sq = float(B) * float((u_sq * a_sq).sum().item())
                 self._batch_sample_energy[layer] = self._batch_sample_energy.get(layer, 0.0) + mean_sample_sq
 
             output.register_hook(_grad_hook)
@@ -119,9 +218,14 @@ class ConflictMonitor:
             h.remove()
         self._handles.clear()
         self._batch_sample_energy.clear()
+        self._norm_weights = None
 
     @torch.no_grad()
-    def step(self, per_sample_sq_error: torch.Tensor | None = None) -> ConflictStats:
+    def step(
+        self,
+        per_sample_sq_error: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
+    ) -> ConflictStats:
         """
         Call right after `loss.backward()` and before `optimizer.step()`.
         Aggregates exact batch conflict across all tracked linear layers and updates EMAs.
@@ -138,9 +242,13 @@ class ConflictMonitor:
                 batch_sample_grad_sq += self._batch_sample_energy.get(layer, g_sq)
 
         self._batch_sample_energy.clear()
-        self._act_sq.clear()
+        self._norm_weights = None
 
-        kurt = compute_error_kurtosis(per_sample_sq_error) if per_sample_sq_error is not None else 3.0
+        kurt = (
+            compute_error_kurtosis(per_sample_sq_error, sample_weights=sample_weights)
+            if per_sample_sq_error is not None
+            else 3.0
+        )
 
         if self.steps == 0:
             self.ema_mean_grad_sq = batch_mean_grad_sq
@@ -157,7 +265,11 @@ class ConflictMonitor:
 
     def stats(self) -> ConflictStats:
         var = max(0.0, self.ema_sample_grad_sq - self.ema_mean_grad_sq)
-        ratio = 1.0 - (self.ema_mean_grad_sq / (self.ema_sample_grad_sq + 1e-12)) if self.ema_sample_grad_sq > 1e-12 else 0.0
+        ratio = (
+            1.0 - (self.ema_mean_grad_sq / (self.ema_sample_grad_sq + 1e-12))
+            if self.ema_sample_grad_sq > 1e-12
+            else 0.0
+        )
         ratio = min(max(ratio, 0.0), 1.0)
         return ConflictStats(
             mean_grad_norm_sq=self.ema_mean_grad_sq,
