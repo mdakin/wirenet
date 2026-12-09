@@ -200,10 +200,56 @@ Trains purely from the 2nd-order viscous Burgers PDE residual $\mathcal{R}[\hat{
 
 ---
 
-## 6. Honest Takeaways & Scientific Clarity From the Cross-Ablations
+## 6. Experiment 04: Real Hardware *ContactNets* Cube-Tossing & MuJoCo `Hopper-v5` MPPI Control (`experiments/04_real_robotics_contact.py`)
 
-1. **De-Confounded Static vs. Active Gain (Identical Hyperparameters):** Holding `coarse_width`, `refine_width`, `refine_blocks`, and `child_weight_decay` strictly identical, switching from uniform sampling to MIS-weighted Active Gate collocation cuts `NeuralAMR`'s Shock MSE by **`50%`** (`0.01413` $\to$ `0.00706` in 2A) and Stiff Contact MSE by **`59%`** (`0.1065` $\to$ `0.0435` in 2B) while simultaneously **improving** Free-Flight MSE (`0.00240` $\to$ `0.00180`) and 20-step closed-loop rollout stability (`0.9494` $\to$ `0.8270`) and unlocking autonomous Level-2 impact refinement (`d2: 4.2%`).
-2. **Data Acquisition vs. Conditional Compute (The Two-Point Active Pareto Frontier):**
-   - `NeuralAMR (Active Gate)` beats **every uniform-data baseline** on shock MSE (`0.00706` vs. `0.00945–0.02290`), contact MSE (`0.0435` vs. `0.0708–0.1606`), and 20-step rollout L2 (`0.8270` vs. `0.8810–1.3543`) at **`3.3×–3.9×` fewer Active FLOPs and `2.15×` faster real wall-clock latency** than `ResNetMLP (Large)`.
-   - Training a dense `ResNetMLP (Large)` on the buffer acquired by `NeuralAMR`'s self-supervised gate (`ResNetMLP (Large) + ActiveAMR Data`) reaches even lower raw MSE (`0.00380` in 2A; `0.0321` in 2B) at the cost of `3.3×–3.9×` more inference FLOPs (`100.2 ms` vs. `46.6 ms` on 32K grids). Thus `NeuralAMR` serves both as a **fast deployable conditional-compute surrogate** (for real-time MPC/rollout batches and dense field queries) and as a **single-model label-free active acquisition oracle** (without needing a 5-model Deep Ensemble).
-3. **Where Uniform Dense Networks Remain Preferable:** On noiseless offline static datasets where active simulator/PDE querying is unavailable (`Static 7K` in 2B) or at tiny batch/width sizes on GPUs without static-shape gathering, dense `ResNetMLP` weight sharing across all $N$ samples remains competitive.
+To move beyond in-repo analytical simulators and test whether `NeuralAMRNet` holds up under **real physical motion-capture sensor noise** and **standard third-party robotics benchmarks with closed-loop control**, we evaluated 3 seeds across two external robotics suites:
+
+### Benchmark 4A: Real Hardware *ContactNets* 3D Cube-Tossing Vicon Dataset (UPenn DAIR Lab, CoRL 2020)
+Evaluates on the public UPenn DAIR Lab [**`DAIRLab/contact-nets`**](https://github.com/DAIRLab/contact-nets) real hardware dataset (Pfrommer et al., CoRL 2020): **`570` physical tosses (`59,383` real 148 Hz Vicon camera transitions)** of a `10.4 cm`, `0.37 kg` acrylic/wooden cube onto a rigid surface (`360` train tosses = `37,485` unlabelled frames; `90` val tosses; `120` held-out test tosses = `12,346` frames, `6.1%` stiff 3D corner/edge/face impacts $\|\Delta v\|_2 > 3.0$ and `93.9%` noisy ballistic flight / frictional rest). Each model predicts 6D velocity impulses $(\Delta v \in \mathbb{R}^3, \Delta\omega \in \mathbb{R}^3)$ from 16D $\mathrm{SE}(3)$-invariant state features $[z, R(q) \in \mathbb{R}^9, v \in \mathbb{R}^3, \omega \in \mathbb{R}^3]$ under a **`9,000`-frame (`24%`) active label budget** (`5,000` uniform + `4,000` active pool queries) and rolls out **`45`-step (`0.30 s`) closed-loop $\mathrm{SE}(3)$ quaternion trajectories** across all 120 unseen real tosses:
+
+| Model | Impact Enrich | Active FLOPs | All 1-Step MSE | **Real 3D Impact MSE** | **Noisy Flight/Rest MSE** | **45-Step Pos L2 (cm)** | **45-Step $\mathrm{SO}(3)$ Err** | Mesh Zoom |
+| :--- | :---: | ---: | :--- | :--- | :--- | :--- | :--- | :--- |
+| `ResNetMLP (Small, Uniform 9K)` | `6.0%` | `9,600` | `1.0705 ± 0.0454` | `11.8253` | `0.36700` | `1.33 ± 0.06 cm` | `24.0°` | — |
+| `FlatMoE (6×36, top-2, Uniform 9K)` | `6.0%` | `8,544` | `1.1056 ± 0.0258` | `11.4931` | `0.42615` | `1.47 ± 0.06 cm` | `27.4°` | — |
+| `ResNetMLP (Med, Uniform 9K)` | `6.0%` | `25,704` | `1.1313 ± 0.0439` | `11.9607` | `0.42295` | `1.45 ± 0.06 cm` | `27.1°` | — |
+| `MultiScaleFourierMLP (Uniform 9K)` | `6.0%` | `25,704` | `1.2539 ± 0.0363` | `12.3856` | `0.52571` *(overfits noise!)* | `1.33 ± 0.01 cm` | `25.7°` | — |
+| `ResNetMLP (Large, Uniform 9K)` | `6.0%` | `49,552` | `1.0951 ± 0.0172` | `11.7803` | `0.39618` | `1.36 ± 0.07 cm` | `26.5°` | — |
+| `NeuralAMR (Static Uniform 9K)` | `6.0%` | `14,636` | `1.1551 ± 0.0238` | `12.3678` | `0.42168` | `1.30 ± 0.01 cm` | `24.5°` | `d1:12.8%, d2:2.0%` |
+| **`NeuralAMR (Active Gate, 5K+4K)`** | **`29.4%`** | **`14,479`** | **`0.9805 ± 0.0294`** *(best 1×!)* | **`10.8824`** *(best 1×!)* | **`0.33275`** *(best 1×!)* | **`1.21 ± 0.03 cm`** | **`24.0°`** *(best 1×!)* | **`d1:11.7%, d2:2.2%`** |
+| `ResNetMLP (Large) + ActiveAMR Data` | `29.4%` | `49,552` | `1.0701 ± 0.0189` | `11.0616` | `0.41653` *(overfits noise)* | `1.20 ± 0.03 cm` | `25.3°` | *(3.42× more FLOPs)* |
+| *Oracle:* `DeepEnsemble (5× Med, Active)` | `33.1%` | `128,520` | `0.8034 ± 0.0080` | `9.0359` | `0.26489` | `0.98 ± 0.02 cm` | `21.4°` | *(8.88× more FLOPs)* |
+| *Ceiling:* `ResNetMLP (Large, Full 37.5K)` | `6.0%` | `49,552` | `0.9108 ± 0.0099` | `9.8937` | `0.32317` | `1.06 ± 0.06 cm` | `22.7°` | *(4.16× more labels)* |
+
+![Benchmark 4A Real Hardware ContactNets 3D Cube Tossing](outputs/exp04a_contactnets_real_hardware.png)
+
+**Crucial Real-Hardware Discovery — Real Vicon Noise Reverses the Clean-Sim Dense Advantage:**
+In noiseless simulation (`2B`, `3A`, `4B`), `ResNetMLP (Large) + ActiveAMR Data` reaches lower 1-step MSE than `NeuralAMR (Active Gate)` at `3.3–4.3×` higher FLOPs. On **real physical Vicon camera hardware**, `NeuralAMR (Active Gate)` (`0.9805` All MSE, `10.88` Impact MSE, `0.3328` Smooth MSE, `24.0°` $\mathrm{SO}(3)$ error @ `14,479` FLOPs) **beats `ResNetMLP (Large) + ActiveAMR Data` (`1.0701` All MSE, `11.06` Impact MSE, `0.4165` Smooth MSE, `25.3°` $\mathrm{SO}(3)$ error @ `49,552` FLOPs) across all 3 seeds!** Because finite-difference Vicon camera velocities inject high-frequency measurement jitter everywhere, wide global networks (`ResNetMLP Med/Large`) and especially `MultiScaleFourierMLP` (`0.5257` Smooth MSE — **`58%` worse** than `NeuralAMR`) memorize sensor noise across the `93.9%` smooth flight/rest bulk. By contrast, `NeuralAMR`'s compact `CoarseTrunk` acts as a natural low-frequency denoiser over free flight (`g_1 = 0` on `88.3%` of frames) while unlocking high-frequency Fourier cores strictly on the `6.1%` physical 3D impacts (`4.9×` unsupervised impact enrichment with `0` contact labels).
+
+### Benchmark 4B: MuJoCo `Hopper-v5` Active World-Model Learning & Closed-Loop MPPI Control
+Trains 14D $\to$ 11D world models on `gymnasium[mujoco]` **`Hopper-v5`** under a strict **`10,000`-step MuJoCo simulator budget** (`6,000` uniform + `4,000` active queries from a `24,000`-candidate pool; `0` MuJoCo `data.ncon` contact flags exposed during training), evaluates 1-step accuracy on `2,500` unseen transitions (`18.6%` true foot/ground contact `ncon > 0`, `81.4%` aerial phase), and deploys each learned world model inside a **closed-loop MPPI controller** (`384 × 12 = 4,608` rollouts per control tick) inside the live MuJoCo `Hopper-v5` simulator:
+
+| Model | Contact Enrich | Active FLOPs | All 1-Step MSE | **Foot-Contact MSE** | Aerial MSE | **Closed-Loop MPPI Return** | **Real MPPI Control Hz** | Mesh Zoom |
+| :--- | :---: | ---: | :--- | :--- | :--- | :--- | :--- | :--- |
+| `ResNetMLP (Small, Uniform 10K)` | `18.8%` | `20,832` | `0.0123 ± 0.0002` | `0.0347` | `0.00716` | `148.4 ± 3.7` | `86.6 Hz` | — |
+| `ResNetMLP (Med, Uniform 10K)` | `18.8%` | `60,648` | `0.0089 ± 0.0005` | `0.0236` | `0.00548` | `132.6 ± 14.6` | `56.0 Hz` | — |
+| `MultiScaleFourierMLP (Uniform 10K)` | `18.8%` | `60,648` | `0.0096 ± 0.0005` | `0.0257` | `0.00594` | `135.1 ± 10.5` | `50.6 Hz` | — |
+| `ResNetMLP (Large, Uniform 10K)` | `18.8%` | `137,472` | `0.0074 ± 0.0002` | `0.0195` | `0.00465` | `140.2 ± 2.0` | `38.7 Hz` | — |
+| `DeepEnsemble (5× Med, Active 6K+4K)` | `75.1%` | `225,360` | `0.0061 ± 0.0001` | `0.0158` | `0.00392` | `142.0 ± 3.1` | `15.6 Hz` | — |
+| `NeuralAMR (Static Uniform 10K)` | `18.8%` | `32,918` | `0.0154 ± 0.0003` | `0.0402` | `0.00974` | `134.2 ± 27.6` | `23.2 Hz` | `d1:19.4%, d2:4.7%` |
+| **`NeuralAMR (Active Gate, 6K+4K)`** | **`72.8%`** | **`32,019`** | `0.0110 ± 0.0002` | **`0.0272`** *(-32% vs Static)* | `0.00726` | **`145.6 ± 4.2`** | **`23.6 Hz`** *(1.51× Ensemble)* | **`d1:17.6%, d2:4.0%`** |
+| **`ResNetMLP (Large) + ActiveAMR Data`** | **`72.8%`** | `137,472` | **`0.0059 ± 0.0001`** *(best!)* | **`0.0151`** *(beats 5× PETS!)* | **`0.00378`** *(best!)* | **`144.7 ± 4.4`** | **`37.5 Hz`** *(2.40× Ensemble)* | — |
+
+![Benchmark 4B MuJoCo Hopper-v5 Active World-Model & MPPI Control](outputs/exp04b_mujoco_hopper_mppi.png)
+
+---
+
+## 7. Honest Takeaways & Scientific Clarity From the Cross-Ablations
+
+1. **De-Confounded Static vs. Active Gain (Identical Hyperparameters):** Holding architecture, widths, and weight decay strictly identical, MIS-weighted Active Gate collocation cuts `NeuralAMR`'s Shock MSE by **`50%`** (`2A`), Stiff Contact MSE by **`59%`** (`2B`), Real Vicon 3D Impact MSE by **`12%`** (`4A`), and MuJoCo `Hopper-v5` Foot-Contact MSE by **`32%`** (`4B`, lifting MPPI hopping return from `134.2 ± 27.6` $\to$ **`145.6 ± 4.2`**).
+2. **Real Sensor Noise vs. Clean Simulation (When Localized Gating Beats Wide Dense Networks Outright):**
+   - In **noiseless simulation** (`2A`, `2B`, `3A`, `4B`), distilling `NeuralAMR`'s gate-acquired buffer into `ResNetMLP (Large) + ActiveAMR Data` achieves the lowest 1-step & contact MSE in every table—**beating even a `5× PETS Deep Ensemble`** on both 12D Contact (`0.0321` vs. `0.0362` in `3A`) and MuJoCo `Hopper-v5` (`0.0151` vs. `0.0158` Contact MSE at **`2.4×` faster MPPI control Hz** in `4B`).
+   - On **real physical Vicon camera hardware** (`4A`), `NeuralAMR (Active Gate)` **beats `ResNetMLP (Large) + ActiveAMR Data` outright** (`0.9805` vs. `1.0701` All MSE; `10.88` vs. `11.06` Impact MSE; `0.3328` vs. `0.4165` Smooth MSE) at **`3.4×` fewer FLOPs**, proving that gating high-frequency capacity away from noisy smooth regimes acts as an structural inductive-bias regularizer against real sensor jitter.
+3. **Candid Eager-Python Dispatch Hardware Crossover (`B = 384` vs. `B = 32,768`):**
+   - On large field/rollout batches (`B = 32,768` in `2A`), `NeuralAMR`'s `3.9×` FLOP reduction translates directly into **`2.15×` faster real wall-clock latency** (`46.6 ms` vs. `99.4 ms` for `ResNetMLP Large`).
+   - Conversely, at small batch and narrow width (`B = 384, width = 48–56` in `4B` MPPI), eager PyTorch per-level boolean gather/scatter (`active_idx[open_mask]`) incurs Python dispatch overhead, running at `23.6 Hz` (`1.51×` faster than `5× DeepEnsemble`'s `15.6 Hz`, despite `7.0×` fewer FLOPs, and slower in wall-clock Hz than a single fused `[384 × 128]` dense GEMM at `37.5–38.7 Hz`). Quantifying this exact `(Batch Size × Hidden Width × Active Duty Cycle)` wall-clock crossover and providing a `torch.compile`-friendly static-shape mode are key systems targets.
+
