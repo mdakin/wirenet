@@ -29,6 +29,7 @@ expensive per-sample backpropagation loops:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -122,6 +123,22 @@ def effective_output_dim(
     sum_m2 = float((mean_k * mean_k).sum().item())
     k_eff = (sum_m * sum_m) / (sum_m2 + eps)
     return min(max(k_eff, 1.0), float(e2.size(-1)))
+
+
+def calibrated_tau_eff(tau_refine: float, k_eff: float) -> float:
+    """
+    Wilson-Hilferty cube-root `chi^2_{k_eff} / k_eff` quantile anchored identically to
+    `tau_refine` at `k_eff = 1.0`. Preserves a dimension-invariant Gaussian exceedance probability
+    (`~19.7% < 1/3` for `tau_refine = 1.65`) across all `k_eff in [1, 100]`, eliminating the
+    high-dimensional threshold collapse of `1 + (tau_refine - 1) / sqrt(k_eff)`.
+    """
+    if k_eff <= 1.0 + 1e-9 or tau_refine <= 1.0:
+        return float(tau_refine)
+    c1 = 2.0 / 9.0
+    z_wh = ((tau_refine ** (1.0 / 3.0)) - (1.0 - c1)) / math.sqrt(c1)
+    ck = 2.0 / (9.0 * k_eff)
+    cube_root = 1.0 - ck + z_wh * math.sqrt(ck)
+    return float(max(1.0, cube_root * cube_root * cube_root))
 
 
 class ConflictMonitor:

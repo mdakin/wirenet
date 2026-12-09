@@ -1,5 +1,6 @@
 from wirenet.amr import (
     AMRStats,
+    C2PrototypePatchRouter,
     CoarseTrunk,
     NeuralAMRNet,
     RefinementCore,
@@ -19,6 +20,7 @@ from wirenet.baselines import (
 from wirenet.conflict import (
     ConflictMonitor,
     ConflictStats,
+    calibrated_tau_eff,
     compute_error_kurtosis,
     effective_output_dim,
 )
@@ -26,6 +28,7 @@ from wirenet.gates import LocalizedZoomGate
 
 __all__ = [
     "AMRStats",
+    "C2PrototypePatchRouter",
     "CoarseTrunk",
     "ConflictMonitor",
     "ConflictStats",
@@ -38,6 +41,7 @@ __all__ = [
     "RefinementCore",
     "RefinementLevel",
     "ResNetMLP",
+    "calibrated_tau_eff",
     "compute_error_kurtosis",
     "count_parameters",
     "count_total_parameters",
