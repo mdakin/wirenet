@@ -29,4 +29,5 @@ uv run python experiments/generate_concept_diagram.py
 uv run python -u experiments/01_multiscale_probe.py
 uv run python -u experiments/02_physical_stiffness.py
 uv run python -u experiments/03_active_and_pinn.py
+uv run python -u experiments/04_real_robotics_contact.py
 ```
