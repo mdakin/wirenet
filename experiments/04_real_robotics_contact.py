@@ -1106,12 +1106,27 @@ def _build_4b_model(arch: str, in_dim: int, out_dim: int) -> nn.Module:
         return NeuralAMRNet(
             in_dim,
             out_dim,
-            coarse_width=56,
-            refine_width=56,
+            coarse_width=72,
+            refine_width=64,
             refine_blocks=2,
-            tau_refine=2.1,
-            child_weight_decay=8e-3,
+            tau_refine=1.80,
+            child_weight_decay=8e-4,
             max_levels=2,
+            max_patches_per_level=1,
+            forward_mode="auto",
+        )
+    if arch == "tree_amr":
+        return NeuralAMRNet(
+            in_dim,
+            out_dim,
+            coarse_width=72,
+            refine_width=36,
+            refine_blocks=1,
+            tau_refine=1.80,
+            child_weight_decay=8e-4,
+            max_levels=2,
+            max_patches_per_level=4,
+            forward_mode="auto",
         )
     raise ValueError(f"Unknown 4B arch={arch!r}")
 
@@ -1457,6 +1472,12 @@ def _train_and_eval_4b_job(job: dict[str, Any]) -> dict[str, Any]:
         model, env_id, x_mean, x_std, y_mean, y_std, seed=seed, n_episodes=4, max_steps=300
     )
 
+    patch_counts = (
+        [int(lvl.num_patches) for lvl in model.levels]  # type: ignore[union-attr]
+        if isinstance(model, NeuralAMRNet)
+        else []
+    )
+
     return {
         "name": job["name"],
         "arch": arch,
@@ -1464,6 +1485,7 @@ def _train_and_eval_4b_job(job: dict[str, Any]) -> dict[str, Any]:
         "params": count_parameters(model),
         "active_flops": aflops,
         "zoom_rates": zrates,
+        "patch_counts": patch_counts,
         "hit_rate": hit_rate,
         "train_wall_s": train_wall_s,
         "mse_all": float(sq_err.mean().item()),
@@ -1519,12 +1541,12 @@ def _measure_mppi_control_hz(
 
 
 def _run_single_mujoco_env(env_id: str, seeds: list[int], max_workers: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    print("\n" + "-" * 150, flush=True)
+    print("\n" + "-" * 155, flush=True)
     print(
         f"BENCHMARK 4B ({env_id}): 15,000 Env Steps (8K Uniform + 7K Active) -> MPPI Planner (B=512 x H=25, 300-Step Episodes)",
         flush=True,
     )
-    print("-" * 150, flush=True)
+    print("-" * 155, flush=True)
     bundle = build_mujoco_phase1_and_candidates(env_id, n_phase1=8000, n_candidates=45000, n_test=3000, seed=42)
     in_dim = int(bundle["obs_dim"] + bundle["act_dim"])
     out_dim = int(bundle["obs_dim"] + 1)
@@ -1546,6 +1568,7 @@ def _run_single_mujoco_env(env_id: str, seeds: list[int], max_workers: int) -> t
         ("DeepEnsemble (5x Med Active, 8K+7K)", "ens_active", "ensemble"),
         ("NeuralAMR (Static 15K Unif)", "unif_15k", "amr"),
         ("NeuralAMR (Active Gate, 8K+7K)", "amr_active", "amr"),
+        ("NeuralAMR (Tree-AMR k=4, 8K+7K)", "amr_active", "tree_amr"),
     ]
 
     jobs1 = [
@@ -1594,6 +1617,7 @@ def _run_single_mujoco_env(env_id: str, seeds: list[int], max_workers: int) -> t
         "DeepEnsemble (5x Med Active, 8K+7K)",
         "ResNet-L + Ensemble Data (8K+7K)",
         "NeuralAMR (Active Gate, 8K+7K)",
+        "NeuralAMR (Tree-AMR k=4, 8K+7K)",
         "ResNet-L + ActiveAMR Data (8K+7K)",
     ]
 
@@ -1624,10 +1648,12 @@ def _run_single_mujoco_env(env_id: str, seeds: list[int], max_workers: int) -> t
         z_str = ""
         if any(r["zoom_rates"] for r in runs):
             max_L = max(len(r["zoom_rates"]) for r in runs)
-            zm = [
-                f"d{d+1}:{np.mean([r['zoom_rates'][d]*100 for r in runs if len(r['zoom_rates'])>d]):4.1f}%"
-                for d in range(max_L)
-            ]
+            zm = []
+            for d in range(max_L):
+                zr_d = np.mean([r["zoom_rates"][d] * 100 for r in runs if len(r["zoom_rates"]) > d])
+                pc_d = int(round(float(np.mean([r["patch_counts"][d] for r in runs if len(r["patch_counts"]) > d]))))
+                p_tag = f"({pc_d}p)" if pc_d > 1 else ""
+                zm.append(f"d{d+1}{p_tag}:{zr_d:4.1f}%")
             z_str = f" [{', '.join(zm)}]"
 
         gpu_str = f"/{hz_gpu:4.1f}Hz(GPU)" if has_cuda else ""
@@ -1657,11 +1683,23 @@ def _run_single_mujoco_env(env_id: str, seeds: list[int], max_workers: int) -> t
     return summaries, bundle
 
 
-def run_benchmark_4b(seeds: list[int], out_dir: Path, max_workers: int) -> dict[str, list[dict[str, Any]]]:
-    hop_sum, hop_b = _run_single_mujoco_env("Hopper-v5", seeds, max_workers)
-    che_sum, che_b = _run_single_mujoco_env("HalfCheetah-v5", seeds, max_workers)
-    _plot_benchmark_4b(hop_sum, hop_b, che_sum, che_b, out_dir)
-    return {"Hopper-v5": hop_sum, "HalfCheetah-v5": che_sum}
+def run_benchmark_4b(
+    seeds: list[int], out_dir: Path, max_workers: int, env_filter: str = "all"
+) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {}
+    hop_sum: list[dict[str, Any]] = []
+    hop_b: dict[str, Any] = {}
+    che_sum: list[dict[str, Any]] = []
+    che_b: dict[str, Any] = {}
+    if env_filter in ("all", "Hopper-v5"):
+        hop_sum, hop_b = _run_single_mujoco_env("Hopper-v5", seeds, max_workers)
+        out["Hopper-v5"] = hop_sum
+    if env_filter in ("all", "HalfCheetah-v5"):
+        che_sum, che_b = _run_single_mujoco_env("HalfCheetah-v5", seeds, max_workers)
+        out["HalfCheetah-v5"] = che_sum
+    if env_filter == "all":
+        _plot_benchmark_4b(hop_sum, hop_b, che_sum, che_b, out_dir)
+    return out
 
 
 def _plot_benchmark_4b(
@@ -1672,6 +1710,7 @@ def _plot_benchmark_4b(
     out_dir: Path,
 ) -> None:
     fig, axes = plt.subplots(2, 3, figsize=(19.5, 9.2), dpi=160)
+    use_gpu_hz = torch.cuda.is_available() and any(s["hz_gpu"] > 0 for s in hop_sum)
 
     styles = {
         "ResNetMLP (Med, 15K Unif)": ("o", "#868e96"),
@@ -1681,32 +1720,35 @@ def _plot_benchmark_4b(
         "MCDropout (10-pass Active, 8K+7K)": ("P", "#f08c00"),
         "DeepEnsemble (5x Med Active, 8K+7K)": ("D", "#1864ab"),
         "NeuralAMR (Static 15K Unif)": ("v", "#ae3ec9"),
-        "NeuralAMR (Active Gate, 8K+7K)": ("*", "#c92a2a"),
+        "NeuralAMR (Active Gate, 8K+7K)": ("d", "#e03131"),
+        "NeuralAMR (Tree-AMR k=4, 8K+7K)": ("*", "#2b8a3e"),
         "ResNet-L + ActiveAMR Data (8K+7K)": ("X", "#0b7285"),
     }
 
     for row, (env_id, sums, bundle) in enumerate([("Hopper-v5", hop_sum, hop_b), ("HalfCheetah-v5", che_sum, che_b)]):
-        # Col 1: Onboard CPU MPPI Control Frequency (Hz) vs Episodic Return
+        # Col 1: Real-Time MPPI Control Frequency (Hz) vs Episodic Return
         ax0 = axes[row, 0]
         for sm in sums:
             if sm["name"] in styles:
                 mk, col = styles[sm["name"]]
+                hz_val = sm["hz_gpu"] if use_gpu_hz else sm["hz_cpu"]
                 ax0.errorbar(
-                    sm["hz_cpu"],
+                    hz_val,
                     sm["mppi_return"],
                     yerr=sm["mppi_std"],
                     fmt=mk,
                     color=col,
-                    markersize=12.5 if mk == "*" else 8.0,
+                    markersize=13.5 if mk == "*" else 8.0,
                     capsize=3,
                     label=sm["name"],
                 )
-        ax0.set_xlabel("Onboard CPU MPPI Control Freq (Hz, B=512×H=25)")
+        hz_lbl = "CUDA GPU" if use_gpu_hz else "Onboard CPU"
+        ax0.set_xlabel(f"{hz_lbl} MPPI Control Freq (Hz, B=512×H=25)")
         ax0.set_ylabel("Closed-Loop Episodic Return (higher = better)")
         ax0.set_title(f"{env_id}: Control Frequency (Hz) vs. MPPI Return", fontweight="bold", fontsize=9.8)
         ax0.grid(True, alpha=0.3)
         if row == 0:
-            ax0.legend(fontsize=6.6, loc="lower left")
+            ax0.legend(fontsize=6.4, loc="lower left")
 
         # Col 2: Inference Active FLOPs vs Stiff Contact-Impact MSE
         ax1 = axes[row, 1]
@@ -1718,7 +1760,7 @@ def _plot_benchmark_4b(
                     sm["mse_contact"],
                     marker=mk,
                     color=col,
-                    markersize=12.5 if mk == "*" else 8.0,
+                    markersize=13.5 if mk == "*" else 8.0,
                     linestyle="None",
                     label=sm["name"],
                 )
@@ -1729,9 +1771,9 @@ def _plot_benchmark_4b(
         ax1.set_title(f"{env_id}: Compute vs. Stiff Contact-Frame Error", fontweight="bold", fontsize=9.8)
         ax1.grid(True, alpha=0.3)
 
-        # Col 3: Closed-Loop MPPI Telemetry + Autonomous AMR Contact Zoom
+        # Col 3: Closed-Loop MPPI Telemetry + Autonomous Tree-AMR Contact Zoom
         ax2 = axes[row, 2]
-        amr_sm = next(s for s in sums if s["name"] == "NeuralAMR (Active Gate, 8K+7K)")
+        amr_sm = next(s for s in sums if s["name"] == "NeuralAMR (Tree-AMR k=4, 8K+7K)")
         tr = amr_sm["runs"][0]["traces"][0]
         forces = np.array(tr["force"])
         depths = tr["depth"]
@@ -1744,7 +1786,7 @@ def _plot_benchmark_4b(
         ax2.set_xlabel("Closed-Loop MPPI Step t")
         ax2.set_ylabel("Ground Reaction Force (N)")
         ax2.set_title(
-            f"{env_id}: MPPI Gait Impacts & AMR Zoom (Return={tr['return']:.0f})",
+            f"{env_id}: Tree-AMR MPPI Gait Impacts & Zoom (Return={tr['return']:.0f})",
             fontweight="bold",
             fontsize=9.6,
         )
@@ -1761,6 +1803,7 @@ def _plot_benchmark_4b(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--bench", choices=["all", "4a", "4b"], default="all")
+    parser.add_argument("--env", choices=["all", "Hopper-v5", "HalfCheetah-v5"], default="all")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument(
         "--workers",
@@ -1777,7 +1820,7 @@ if __name__ == "__main__":
     if args.bench in ("all", "4a"):
         run_benchmark_4a(args.seeds, out_dir, max_workers=args.workers)
     if args.bench in ("all", "4b"):
-        run_benchmark_4b(args.seeds, out_dir, max_workers=args.workers)
+        run_benchmark_4b(args.seeds, out_dir, max_workers=args.workers, env_filter=args.env)
 
     print(
         f"\nCompleted Experiment 04 Phase 2 Robotics Suite ({args.bench}, seeds={args.seeds}) "

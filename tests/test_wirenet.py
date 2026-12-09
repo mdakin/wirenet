@@ -5,6 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from wirenet import (
+    C2PrototypePatchRouter,
     ConflictMonitor,
     DeepEnsembleResNet,
     FlatMoE,
@@ -14,6 +15,7 @@ from wirenet import (
     NeuralAMRNet,
     RefinementLevel,
     ResNetMLP,
+    calibrated_tau_eff,
     compute_error_kurtosis,
     count_parameters,
     update_amr_cosine_lr,
@@ -413,3 +415,144 @@ def test_importance_weighted_active_amr_loss():
     assert isinstance(lvl0, RefinementLevel)
     assert model.coarse.in_proj.weight.grad is not None
     assert lvl0.core.head.weight.grad is not None
+
+
+def test_wilson_hilferty_calibrated_tau_eff_preserves_chi2_tail_across_dimensions():
+    """Verify calibrated_tau_eff matches tau_refine at K=1 and locks Gaussian tail rate ~20% (< 1/3) up to K=32."""
+    assert abs(calibrated_tau_eff(1.65, 1.0) - 1.65) < 1e-12
+    torch.manual_seed(42)
+    for k_dim in (1, 6, 18, 32):
+        tau_k = calibrated_tau_eff(1.65, float(k_dim))
+        noise_sq = (torch.randn(60_000, k_dim) ** 2).mean(dim=-1)
+        exceed_rate = float((noise_sq > tau_k).float().mean().item())
+        assert 0.17 < exceed_rate < 0.23, f"K={k_dim}: tau_eff={tau_k:.4f} gave tail {exceed_rate:.4f} (expected ~0.20)"
+
+
+def test_lateral_multipatch_tree_amr_zero_jump_c2_smoothness_and_state_dict():
+    """
+    Verify Lateral Multi-Patch Tree-AMR invariants:
+      1. Exact 0.0 function jump at 1 -> 4 lateral patch split even after level-1 training.
+      2. C^2 continuous 2nd spatial derivatives across prototype patch seams.
+      3. Scheduler extension, sparse patch FLOP skipping, and strict state_dict round-trip.
+    """
+    torch.manual_seed(33)
+    model = NeuralAMRNet(in_dim=4, out_dim=3, coarse_width=16, refine_width=16, max_levels=2, max_patches_per_level=4)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=12)
+
+    x = torch.randn(48, 4)
+    y = torch.sin(x[:, :3] * 2.5) + 0.5 * (x[:, 3:4] > 0.0).float()
+
+    model.subdivide(optimizer=opt, scheduler=sched, birth_epoch=1)
+    for _ in range(4):
+        opt.zero_grad()
+        loss, _ = model.compute_training_loss(x, y)
+        loss.backward()
+        model.update_conflict_stats()
+        opt.step()
+        sched.step()
+
+    model.eval()
+    with torch.no_grad():
+        y_before = model(x)
+
+    added = model.branch_frontier_laterally(num_patches=4, optimizer=opt, scheduler=sched, birth_epoch=5)
+    assert added == 3
+    lvl0 = model.levels[0]
+    assert isinstance(lvl0, RefinementLevel) and lvl0.num_patches == 4
+
+    model.eval()
+    with torch.no_grad():
+        y_after_split = model(x)
+    assert torch.allclose(y_before, y_after_split, atol=1e-6), f"Lateral split jump: {(y_before - y_after_split).abs().max()}"
+
+    # Train specialized patches across clusters
+    model.train()
+    for _ in range(5):
+        opt.zero_grad()
+        loss, _ = model.compute_training_loss(x, y)
+        loss.backward()
+        model.update_conflict_stats()
+        model.clip_gradients(2.0)
+        opt.step()
+        sched.step()
+
+    # Check C^2 smoothness & exact 0.0 sparse skip of C2PrototypePatchRouter along a 1D line crossing patch seams
+    router = C2PrototypePatchRouter(in_dim=2, feat_dim=0, num_patches=4).double()
+    with torch.no_grad():
+        angles = torch.tensor([0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi], dtype=torch.float64)
+        router.prototypes.copy_(torch.stack([torch.cos(angles), torch.sin(angles)], dim=-1))
+
+    max_jumps_by_grid: list[float] = []
+    for n_pts in (121, 1201, 12001):
+        ts = torch.linspace(-2.0, 2.0, n_pts, dtype=torch.float64, requires_grad=True)
+        pts = torch.stack([ts, torch.full_like(ts, 0.75)], dim=-1)
+        pi = router(pts)
+        assert torch.allclose(pi.sum(dim=-1), torch.ones_like(ts), atol=1e-7)
+        assert (pi == 0.0).any(), "Expected exact 0.0 sparse skip on opposite prototype patches"
+        worst_jump = 0.0
+        for m in range(4):
+            dpi = torch.autograd.grad(pi[:, m].sum(), ts, create_graph=True)[0]
+            d2pi = torch.autograd.grad(dpi.sum(), ts, retain_graph=(m < 3), create_graph=False)[0]
+            assert torch.isfinite(d2pi).all()
+            worst_jump = max(worst_jump, float((d2pi[1:] - d2pi[:-1]).abs().max().item()))
+        max_jumps_by_grid.append(worst_jump)
+
+    # For a true C^2 function (Lipschitz 2nd derivative), 10x grid refinement shrinks adjacent d2 jumps O(h) -> 0
+    assert max_jumps_by_grid[1] < 0.22 * max_jumps_by_grid[0]
+    assert max_jumps_by_grid[2] < 0.12 * max_jumps_by_grid[1]
+    assert max_jumps_by_grid[2] < 0.50, f"Discontinuous 2nd derivative jump {max_jumps_by_grid[2]:.3f}"
+
+    # Strict state_dict round-trip into a fresh 0-level, 1-patch instance
+    model.eval()
+    with torch.no_grad():
+        y_ref, st_ref = model(x, return_stats=True)
+    assert st_ref.level_patch_counts == [4]
+    assert st_ref.active_flops < st_ref.max_flops
+
+    fresh = NeuralAMRNet(in_dim=4, out_dim=3, coarse_width=16, refine_width=16, max_levels=2, max_patches_per_level=1)
+    fresh.load_state_dict(model.state_dict(), strict=True)
+    assert fresh.num_refinement_levels == 1
+    assert isinstance(fresh.levels[0], RefinementLevel) and fresh.levels[0].num_patches == 4
+    fresh.eval()
+    with torch.no_grad():
+        y_loaded, st_loaded = fresh(x, return_stats=True)
+    assert torch.allclose(y_ref, y_loaded, atol=1e-6)
+    assert abs(st_ref.active_flops - st_loaded.active_flops) < 1e-4
+
+
+def test_zero_sync_forward_modes_match_dynamic_on_cpu_and_cuda():
+    """Verify 'dynamic', 'masked_dense', 'static_topk', and 'auto' match to numerical precision."""
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev_str in devices:
+        dev = torch.device(dev_str)
+        torch.manual_seed(77)
+        model = NeuralAMRNet(
+            in_dim=6, out_dim=4, coarse_width=20, refine_width=20, max_levels=2, max_patches_per_level=4
+        ).to(dev)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        model.subdivide(opt)
+        model.branch_frontier_laterally(4, opt)
+        model.subdivide(opt)
+
+        x_tr = torch.randn(256, 6, device=dev)
+        y_tr = torch.randn(256, 4, device=dev)
+        for _ in range(4):
+            opt.zero_grad()
+            loss, _ = model.compute_training_loss(x_tr, y_tr)
+            loss.backward()
+            opt.step()
+
+        model.eval()
+        x_te = torch.randn(128, 6, device=dev)
+        outs = {}
+        with torch.no_grad():
+            for mode in ("dynamic", "masked_dense", "static_topk", "auto"):
+                model.forward_mode = mode
+                outs[mode] = model(x_te)
+
+        for mode in ("masked_dense", "static_topk", "auto"):
+            assert torch.allclose(outs["dynamic"], outs[mode], atol=1e-5), (
+                f"[{dev_str}] Mode {mode} diverged from dynamic: {(outs['dynamic'] - outs[mode]).abs().max()}"
+            )
+
